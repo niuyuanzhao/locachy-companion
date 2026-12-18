@@ -165,8 +165,10 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var resetting = false
     private var captureWidth = 0
     private var captureHeight = 0
-    private var sleepAssertion: IOPMAssertionID = 0
     private var wakeAssertion: IOPMAssertionID = 0
+    // Main actor: the capture stopped while the Mac's displays slept and is
+    // restarted by the mode watcher once they wake.
+    private var captureOwed = false
     private var activityToken: NSObjectProtocol?
     private var consecutiveEncodeErrors = 0
     private var reconfigRegistered = false
@@ -510,12 +512,12 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     func start() async throws {
         try Task.checkCancellation()
         do {
+            // Connecting wakes the Mac's displays, as plugging in a monitor
+            // does, but never keeps them on: macOS's own display sleep
+            // applies, and input from the receiver counts as user activity
+            // (Input.handle). The activity keeps the Mac out of idle system
+            // sleep while connected, so the link survives the displays sleeping.
             IOPMAssertionDeclareUserActivity("LOCachy Extended Display" as CFString, kIOPMUserActiveLocal, &wakeAssertion)
-            _ = IOPMAssertionCreateWithName(
-                kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
-                IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                "LOCachy Extended Display" as CFString,
-                &sleepAssertion)
             activityToken = ProcessInfo.processInfo.beginActivity(
                 options: [.userInitiated, .latencyCritical],
                 reason: "LOCachy Extended Display streaming"
@@ -773,6 +775,13 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private func recoverStream() async {
         try? await Task.sleep(for: .milliseconds(150))
         guard !stopped, !resetting, let display else { return }
+        // The capture cannot restart while the displays sleep; the session
+        // waits and the mode watcher restarts it when they wake.
+        captureOwed = CGDisplayIsAsleep(CGMainDisplayID()) != 0
+        if captureOwed {
+            SenderLog.info("The Mac's displays are asleep; capture resumes when they wake")
+            return
+        }
         let m = CGDisplayCopyDisplayMode(display.displayID)
         if case .failed(let error) = await rebuildStream(id: display.displayID,
                                                          sourceWidth: m?.pixelWidth ?? panel.width,
@@ -794,8 +803,12 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         modeTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
-                guard let self, !self.stopped, !self.resetting,
-                      var m = CGDisplayCopyDisplayMode(id) else { continue }
+                guard let self, !self.stopped, !self.resetting else { continue }
+                if self.captureOwed {
+                    if CGDisplayIsAsleep(CGMainDisplayID()) == 0 { await self.recoverStream() }
+                    continue
+                }
+                guard var m = CGDisplayCopyDisplayMode(id) else { continue }
                 let now = ProcessInfo.processInfo.systemUptime
                 if now < settleUntil {
                     if m.width != initialTarget.pointsWide || m.height != initialTarget.pointsHigh ||
@@ -1491,10 +1504,6 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if wakeAssertion != 0 {
             IOPMAssertionRelease(wakeAssertion)
             wakeAssertion = 0
-        }
-        if sleepAssertion != 0 {
-            IOPMAssertionRelease(sleepAssertion)
-            sleepAssertion = 0
         }
         let avgMs = encodedCount > 0 ? String(format: "%.1f", totalMs / Double(encodedCount)) : "0.0"
         SenderLog.info("Session stats: frames=\(encodedCount) dropped=\(droppedCount) avg_enc=\(avgMs)ms")
