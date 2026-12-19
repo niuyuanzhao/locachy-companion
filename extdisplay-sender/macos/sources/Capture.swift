@@ -143,6 +143,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var input: RemoteInput?
     private var modeTask: Task<Void, Never>?
     private var capsSyncNegotiated: Bool { panel.supportedInput.contains("capsLock") }
+    private var screenStateNegotiated: Bool { panel.supportedInput.contains("screenState") }
     private var refineTimer: DispatchSourceTimer?
     private var pendingImage: CVImageBuffer?
     private var pendingPts: CMTime = .invalid
@@ -166,9 +167,11 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var captureWidth = 0
     private var captureHeight = 0
     private var wakeAssertion: IOPMAssertionID = 0
-    // Main actor: the capture stopped while the Mac's displays slept and is
-    // restarted by the mode watcher once they wake.
-    private var captureOwed = false
+    // Main actor: the Mac's own screen is off (its displays sleep, or its
+    // session is locked or away from the console). The capture is stopped and
+    // the receiver told (screenState) while it is; input keeps flowing, and the
+    // mode watcher restarts both once the screen is back.
+    private var screenOff = false
     private var activityToken: NSObjectProtocol?
     private var consecutiveEncodeErrors = 0
     private var reconfigRegistered = false
@@ -483,18 +486,22 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 reconfigContext = ctx
                 reconfigRegistered = true
             }
-            let filter = SCContentFilter(display: target, excludingWindows: [])
-            let configuration = makeStreamConfiguration(width: capW, height: capH)
-            let capture = SCStream(filter: filter, configuration: configuration, delegate: self)
-            try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-            stream = capture
-            requestKeyframe()
-            try await capture.startCapture()
-            guard !isStopped else {
-                stream = nil
-                try? capture.removeStreamOutput(self, type: .screen)
-                try? await capture.stopCapture()
-                return
+            // While the Mac's screen is off the capture stays stopped; the mode
+            // watcher starts it once the screen is back.
+            if !screenOff {
+                let filter = SCContentFilter(display: target, excludingWindows: [])
+                let configuration = makeStreamConfiguration(width: capW, height: capH)
+                let capture = SCStream(filter: filter, configuration: configuration, delegate: self)
+                try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+                stream = capture
+                requestKeyframe()
+                try await capture.startCapture()
+                guard !isStopped else {
+                    stream = nil
+                    try? capture.removeStreamOutput(self, type: .screen)
+                    try? await capture.stopCapture()
+                    return
+                }
             }
             startModeWatcher(id: id, initialTarget: activeMode, allowedPointSizes: allowedPointSizes)
             let serialHex = String(format: "0x%08x", claimedSerialNum ?? preferredIdentity?.serialNum ?? 0)
@@ -614,11 +621,6 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                             self?.drainPendingFrame(forceAdmission: false)
                         }
                     }
-                    let filter = SCContentFilter(display: target, excludingWindows: [])
-                    let configuration = self.makeStreamConfiguration(width: capW, height: capH)
-                    let capture = SCStream(filter: filter, configuration: configuration, delegate: self)
-                    try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQueue)
-                    self.stream = capture
                     // Snapshot first: the receiver accepts capsLockState right after welcome, and
                     // every later Mac change is broadcast through the same ordered transport.
                     if self.capsSyncNegotiated {
@@ -628,7 +630,20 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     }
                     self.transport.sendObject(["type": "streamConfig", "codec": self.activeCodec, "width": width,
                                                "height": height, "framesPerSecond": self.panel.fps])
-                    try await capture.startCapture()
+                    if Self.macScreenOff() {
+                        // Connected while the Mac's screen is off: the receiver's panel
+                        // follows it, and the mode watcher starts the capture once it is on.
+                        self.screenOff = true
+                        if self.screenStateNegotiated { self.transport.sendObject(["type": "screenState", "on": false]) }
+                        SenderLog.info("The Mac's screen is off or locked; capture starts when it is on")
+                    } else {
+                        let filter = SCContentFilter(display: target, excludingWindows: [])
+                        let configuration = self.makeStreamConfiguration(width: capW, height: capH)
+                        let capture = SCStream(filter: filter, configuration: configuration, delegate: self)
+                        try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQueue)
+                        self.stream = capture
+                        try await capture.startCapture()
+                    }
                     try Task.checkCancellation()
                     return (ownID, ownMode)
                 } catch {
@@ -707,18 +722,18 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     @MainActor
     private func rebuildStream(id: CGDirectDisplayID, sourceWidth: Int, sourceHeight: Int) async -> RebuildResult {
-        guard !stopped, !recovering, !resetting else { return .skipped }
+        guard !stopped, !recovering, !resetting, !screenOff else { return .skipped }
         recovering = true
         defer { recovering = false }
         try? await Task.sleep(for: .milliseconds(60))
-        guard !stopped, !resetting else { return .skipped }
+        guard !stopped, !resetting, !screenOff else { return .skipped }
         let updated: SCDisplay
         do {
             updated = try await shareable(id)
         } catch {
-            return (stopped || resetting) ? .skipped : .failed(error)
+            return (stopped || resetting || screenOff) ? .skipped : .failed(error)
         }
-        guard !stopped, !resetting else { return .skipped }
+        guard !stopped, !resetting, !screenOff else { return .skipped }
         captureWidth = sourceWidth
         captureHeight = sourceHeight
         let cfg = makeStreamConfiguration(width: sourceWidth, height: sourceHeight)
@@ -728,12 +743,12 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 try await active.updateContentFilter(filter)
                 try await active.updateConfiguration(cfg)
                 requestKeyframe()
-                return (stopped || resetting) ? .skipped : .succeeded
+                return (stopped || resetting || screenOff) ? .skipped : .succeeded
             } catch {
                 // Fall through to full SCStream replacement if in-place update fails.
             }
         }
-        guard !stopped, !resetting else { return .skipped }
+        guard !stopped, !resetting, !screenOff else { return .skipped }
         let oldStream = stream
         let replacement = SCStream(filter: filter, configuration: cfg, delegate: self)
         do {
@@ -741,7 +756,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             stream = replacement
             requestKeyframe()
             try await replacement.startCapture()
-            if stopped || resetting {
+            if stopped || resetting || screenOff {
                 try? replacement.removeStreamOutput(self, type: .screen)
                 try? await replacement.stopCapture()
                 if let oldStream, oldStream !== replacement {
@@ -757,7 +772,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             }
             return .succeeded
         } catch {
-            if stopped || resetting {
+            if stopped || resetting || screenOff {
                 if let oldStream, oldStream !== replacement {
                     try? oldStream.removeStreamOutput(self, type: .screen)
                     try? await oldStream.stopCapture()
@@ -771,21 +786,48 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    /// The Mac's own screen is off: its displays sleep, or its login session is
+    /// locked or switched away from the console. ScreenCaptureKit captures
+    /// nothing then, so the receiver's panel follows (screenState).
+    private static func macScreenOff() -> Bool {
+        if CGDisplayIsAsleep(CGMainDisplayID()) != 0 { return true }
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let onConsole = session[kCGSessionOnConsoleKey] as? Bool, !onConsole { return true }
+        return session["CGSSessionScreenIsLocked"] as? Bool ?? false
+    }
+
+    /// The Mac's screen went off or came back: the receiver is told, and the
+    /// capture stops or restarts (with a keyframe). Input is never paused.
+    @MainActor
+    private func screenTurned(off: Bool) async {
+        guard off != screenOff, !stopped, !resetting else { return }
+        screenOff = off
+        if screenStateNegotiated { transport.sendObject(["type": "screenState", "on": !off]) }
+        guard off else {
+            SenderLog.info("The Mac's screen is on; capture resumes")
+            await recoverStream()
+            return
+        }
+        SenderLog.info("The Mac's screen is off or locked; capture pauses\(screenStateNegotiated ? " and the receiver's panel follows" : "")")
+        if let active = stream {
+            stream = nil
+            try? active.removeStreamOutput(self, type: .screen)
+            try? await active.stopCapture()
+        }
+    }
+
     @MainActor
     private func recoverStream() async {
         try? await Task.sleep(for: .milliseconds(150))
-        guard !stopped, !resetting, let display else { return }
-        // The capture cannot restart while the displays sleep; the session
-        // waits and the mode watcher restarts it when they wake.
-        captureOwed = CGDisplayIsAsleep(CGMainDisplayID()) != 0
-        if captureOwed {
-            SenderLog.info("The Mac's displays are asleep; capture resumes when they wake")
-            return
-        }
+        guard !stopped, !resetting, !screenOff, let display else { return }
+        // The capture cannot run while the Mac's screen is off; the mode
+        // watcher restarts it when the screen is back.
+        if Self.macScreenOff() { await screenTurned(off: true); return }
         let m = CGDisplayCopyDisplayMode(display.displayID)
         if case .failed(let error) = await rebuildStream(id: display.displayID,
                                                          sourceWidth: m?.pixelWidth ?? panel.width,
                                                          sourceHeight: m?.pixelHeight ?? panel.height) {
+            if Self.macScreenOff() { await screenTurned(off: true); return }
             SenderLog.info("Capture stream recovery failed: \(error)")
             transport.stop("Capture stream recovery failed: \(error)")
         }
@@ -804,10 +846,11 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
                 guard let self, !self.stopped, !self.resetting else { continue }
-                if self.captureOwed {
-                    if CGDisplayIsAsleep(CGMainDisplayID()) == 0 { await self.recoverStream() }
-                    continue
-                }
+                let off = Self.macScreenOff()
+                if off != self.screenOff { await self.screenTurned(off: off); continue }
+                if off { continue }
+                // On, but no capture (a restart skipped while another rebuild ran): start it.
+                if self.stream == nil, !self.recovering { await self.recoverStream(); continue }
                 guard var m = CGDisplayCopyDisplayMode(id) else { continue }
                 let now = ProcessInfo.processInfo.systemUptime
                 if now < settleUntil {

@@ -10,7 +10,8 @@ struct SenderError: Error, CustomStringConvertible {
 
 // OpenDisplay pv3 framing with a mandatory authenticated LOCachy v1 profile.
 // Discovery is separate and unauthenticated. No mirror fallback, clipboard,
-// file transfer, or power commands exist in the authenticated stream.
+// file transfer, or power commands exist in the authenticated stream; the
+// sender only reports its own screen (screenState) for the receiver to follow.
 enum Wire {
     static let maxFrame = 8 * 1024 * 1024
     static let maxControl = 32767
@@ -19,7 +20,7 @@ enum Wire {
     static let pskSuite: UInt16 = 0x00A8
     static let alpn = "locachy-extdisplay-v1"
     static let capabilities = ["key", "button", "cancel", "pointer", "scroll"]
-    static let optionalCapabilities = ["touch", "tablet", "capsLock"]
+    static let optionalCapabilities = ["touch", "tablet", "capsLock", "screenState"]
     // Mac-authoritative Caps Lock state: {"type":"capsLockState","caps":Bool} (two keys only).
     static let capsLockStateField = "caps"
 
