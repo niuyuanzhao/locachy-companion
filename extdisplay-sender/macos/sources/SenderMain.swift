@@ -94,6 +94,8 @@ final class Sender {
     var onPairGrant: ((String, String, String, String) -> Void)?
     // A cable receiver remembered this session-code sender; store it like a pairing.
     var onRemembered: ((PairingResult) -> Void)?
+    // Main queue: the live frame numbers while pictures flow (frameAck receivers).
+    var onStats: ((FrameStats) -> Void)?
     var onEnd: ((String, Int32, Bool, ReceiverSession.Redial?) -> Void)?
 
     convenience init(endpoint: ReceiverEndpoint, peer: StoredPeer) throws {
@@ -210,7 +212,13 @@ final class Sender {
                 transport: transport,
                 panel: panel,
                 hostIDOverride: storedHostID,
-                inputCoordinator: inputCoordinator
+                inputCoordinator: inputCoordinator,
+                onStats: { [weak self] stats in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, !self.finished else { return }
+                        self.onStats?(stats)
+                    }
+                }
             )
             capture = session
             captureLock.lock()

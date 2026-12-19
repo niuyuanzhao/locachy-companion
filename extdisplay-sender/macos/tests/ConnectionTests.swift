@@ -140,6 +140,21 @@ enum ConnectionTests {
         ] {
             check(DiscoveryProfile.parseTXT(txt(fields), link: .lan) == nil, "rejects a LAN pairing window with \(reason)")
         }
+        check(DiscoveryProfile.parseTXT(txt(required), link: .lan)?.wireless == false
+              && DiscoveryProfile.parseTXT(txt(required + ["w=1"]), link: .lan)?.wireless == true
+              && DiscoveryProfile.parseTXT(txt(required + ["W=1"]), link: .lan)?.wireless == true,
+              "reads w=1 as a publication on the receiver's wireless interface; absent means wired")
+        check(DiscoveryProfile.parseTXT(txt(required + ["w=1"])) == nil
+              && DiscoveryProfile.parseTXT(txt(required + ["w=1", codeField])) == nil,
+              "rejects w on the cable, which never carries it")
+        for (fields, reason) in [
+            (required + ["w=0"], "w=0"),
+            (required + ["w="], "an empty w"),
+            (required + ["w=yes"], "a w value other than 1"),
+            (required + ["w=1", "W=1"], "a duplicate w key"),
+        ] {
+            check(DiscoveryProfile.parseTXT(txt(fields), link: .lan) == nil, "rejects a LAN advertisement with \(reason)")
+        }
         for (fields, reason) in [
             (["pv=3", "n=\(nonce)", codeField], "legacy pv=3"),
             (["pv=4", codeField], "missing nonce"),
@@ -220,14 +235,60 @@ enum ConnectionTests {
                 check(ReceiverRouting.preferred([lanOffer]) == [lanOffer]
                       && ReceiverRouting.canDial(lanOffer, beside: nil),
                       "can dial the matched LAN offer after cable connection and advertisement are gone")
+                let otherPeer = StoredPeer(hostID: "host-bbbbbbbb", displayName: "Other", identity: peer.identity,
+                                           pskBase32: peer.pskBase32, createdAt: "", lastUsedAt: "")
+                // The receiver publishes its wireless interface under its own instance
+                // and host name with w=1, carrying the same nonce and tags.
+                if let wirelessAdvertisement = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)", "w=1"]), link: .lan),
+                   let wirelessOffer = ResolvedReceiver(name: "wireless-instance", link: lanLink, address: "fe80::5",
+                                                        advertisement: wirelessAdvertisement).choice(matching: [peer]),
+                   let otherWireless = ResolvedReceiver(name: "other-instance", link: lanLink, address: "fe80::6",
+                                                        advertisement: wirelessAdvertisement).choice(matching: [otherPeer]) {
+                    check(cableOffer.rank == .cable && lanOffer.rank == .wiredLAN && wirelessOffer.rank == .wirelessLAN
+                          && wirelessOffer.peerKey == lanOffer.peerKey && wirelessOffer.id != lanOffer.id,
+                          "two publications under different instance names on one link are one paired receiver by its credential tag, ranked cable, wired LAN, wireless LAN")
+                    check(ReceiverRouting.preferred([wirelessOffer, lanOffer]) == [lanOffer]
+                          && ReceiverRouting.preferred([lanOffer, wirelessOffer]) == [lanOffer]
+                          && ReceiverRouting.preferred([wirelessOffer, lanOffer, cableOffer]) == [cableOffer],
+                          "dials the best-ranked endpoint of one receiver independent of discovery order")
+                    check(ReceiverRouting.preferred([otherWireless, wirelessOffer, lanOffer]) == [lanOffer, otherWireless],
+                          "orders receivers by the rank of their best endpoint within the dial cap")
+                    check(ReceiverRouting.canDial(lanOffer, beside: wirelessOffer)
+                          && ReceiverRouting.canDial(cableOffer, beside: wirelessOffer)
+                          && !ReceiverRouting.canDial(wirelessOffer, beside: lanOffer)
+                          && !ReceiverRouting.canDial(wirelessOffer, beside: cableOffer)
+                          && !ReceiverRouting.canDial(otherWireless, beside: lanOffer),
+                          "moves a connection to a better-ranked endpoint of the same receiver, never to a worse one")
+                    check(ReceiverRouting.preferred([wirelessOffer]) == [wirelessOffer]
+                          && ReceiverRouting.canDial(wirelessOffer, beside: nil),
+                          "falls back to the wireless endpoint only once the better ones and their connection are gone")
+                } else { check(false, "resolve matched wireless LAN fixture offers") }
             } else { check(false, "resolve matched cable and LAN fixture offers") }
         } else { check(false, "parse LAN TXT containing an ignored code") }
         if let windowAdvertisement = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)", "pair=1", "name=Desk A"]), link: .lan) {
             let open = ResolvedReceiver(name: "pair-instance", link: lanLink, address: "fe80::4", advertisement: windowAdvertisement)
             let offer = open.pairingOffer(matching: [wrongPeer])
             check(offer?.receiverName == "Desk A" && offer?.nonce == windowAdvertisement.nonce
-                  && offer?.key == "pair:8/pair-instance" && open.choice(matching: [wrongPeer]) == nil,
+                  && offer?.key == "pair:\(nonce)" && open.choice(matching: [wrongPeer]) == nil,
                   "offers pairing for an open LAN window without a matching credential, keyed apart from stored peers")
+            let otherLink = ReceiverLink(name: "wired2", index: 9, kind: .lan)
+            if let wirelessWindow = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)", "pair=1", "name=Desk A", "w=1"]),
+                                                              link: .lan),
+               let otherWindow = DiscoveryProfile.parseTXT(txt(["pv=4", "n=000102030405060708090a0b0c0d0e0f", "pair=1", "name=Desk B"]),
+                                                           link: .lan),
+               let wiredOffer = offer,
+               let wirelessOffer = ResolvedReceiver(name: "pair-instance-wireless", link: lanLink, address: "fe80::7",
+                                                    advertisement: wirelessWindow).pairingOffer(matching: [wrongPeer]),
+               let otherOffer = ResolvedReceiver(name: "pair-instance", link: otherLink, address: "fe80::8",
+                                                 advertisement: otherWindow).pairingOffer(matching: [wrongPeer]) {
+                check(wirelessOffer.key == wiredOffer.key && wiredOffer.rank == .wiredLAN && wirelessOffer.rank == .wirelessLAN
+                      && ReceiverRouting.preferred([wirelessOffer, wiredOffer]) == [wiredOffer]
+                      && ReceiverRouting.preferred([wiredOffer, wirelessOffer]) == [wiredOffer],
+                      "two publications with different instance names and the same nonce are one pairing offer, at the endpoint without w")
+                check(otherOffer.key != wiredOffer.key
+                      && ReceiverRouting.preferred([wirelessOffer, otherOffer, wiredOffer]) == [wiredOffer, otherOffer],
+                      "an instance name never makes two offers with different nonces one receiver")
+            } else { check(false, "parse wireless and second LAN pairing windows") }
             check(open.pairingOffer(matching: [peer]) == nil && open.choice(matching: [peer])?.peerKey == "paired:\(hostID)",
                   "a stored credential that matches the window's tags connects instead of pairing again")
             let overCable = ResolvedReceiver(name: "pair-instance", link: link, address: "fe80::4",

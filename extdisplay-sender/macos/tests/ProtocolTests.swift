@@ -346,9 +346,9 @@ enum ProtocolTests {
         var window = FrameWindow<Int>(acknowledged: true)
         var sent: [(picture: Int, keyframe: Bool)] = []
         func offer(_ picture: Int?) {
-            if let picture { window.hold(picture) }
+            if let picture { window.hold(picture, inFlight: 0) }
             guard window.hasRoom(inFlight: 0), let next = window.take() else { return }
-            window.sent()
+            window.sent(at: 0)
             sent.append(next)
         }
         offer(1)
@@ -358,9 +358,9 @@ enum ProtocolTests {
               "sends exactly two video messages, then nothing while neither is acknowledged")
         check(sent.map(\.keyframe) == [true, false], "the first video message is a keyframe")
         window.requestKeyframe()
-        check(window.hold(6) && window.waiting == 6, "a newer picture replaces the waiting one while the window is full")
+        check(window.hold(6, inFlight: 0) && window.waiting == 6, "a newer picture replaces the waiting one while the window is full")
         do {
-            try window.shown()
+            try window.shown(at: 0)
             check(window.hasRoom(inFlight: 0) && !window.hasRoom(inFlight: 1),
                   "one frameShown opens one slot, and a frame still encoding fills it")
             offer(nil)
@@ -368,17 +368,17 @@ enum ProtocolTests {
             check(sent.last?.keyframe == true, "a keyframe request made while the window was full rides with the next send")
             offer(nil)
             check(sent.count == 3 && !window.hasRoom(inFlight: 0), "each frameShown releases exactly one video message")
-            try window.shown()
+            try window.shown(at: 0)
             offer(7)
             check(sent.last?.picture == 7 && sent.last?.keyframe == false, "the carried keyframe request is spent once")
-            try window.shown()
-            try window.shown()
+            try window.shown(at: 0)
+            try window.shown(at: 0)
             check(window.unshown == 0, "one frameShown per video message balances the window")
         } catch {
             check(false, "frame window accounting: \(error)")
         }
         do {
-            try window.shown()
+            try window.shown(at: 0)
             check(false, "a frameShown with no unacknowledged video message is a protocol error")
         } catch {
             check("\(error)".contains("more frameShown messages than video frames"),
@@ -387,18 +387,74 @@ enum ProtocolTests {
 
         var unpacedWindow = FrameWindow<Int>(acknowledged: false)
         for picture in 1...5 {
-            unpacedWindow.hold(picture)
+            unpacedWindow.hold(picture, inFlight: 0)
             _ = unpacedWindow.take()
-            unpacedWindow.sent()
+            unpacedWindow.sent(at: 0)
         }
         check(unpacedWindow.hasRoom(inFlight: 2) && unpacedWindow.unshown == 0,
               "without frameAck the window never holds video back (today's behaviour)")
         do {
-            try unpacedWindow.shown()
+            try unpacedWindow.shown(at: 0)
             check(false, "frameShown without frameAck is a protocol error")
         } catch {
             check("\(error)".contains("did not offer frameAck"), "frameShown without frameAck is a protocol error with its reason")
         }
+        frameStatsTests()
+    }
+
+    // Live numbers, computed only when a frameShown arrives. Times are exact
+    // binary fractions so period boundaries are exact.
+    static func frameStatsTests() {
+        var window = FrameWindow<Int>(acknowledged: true)
+        var lines: [(index: Int, stats: FrameStats)] = []
+        do {
+            // The first frameShown opens the period; pictures before it are not counted.
+            window.hold(0, inFlight: 0)
+            _ = window.take()
+            window.sent(at: 0.5)
+            check(try window.shown(at: 1.0) == nil, "the first frameShown starts a period and reports nothing")
+            // One video message every 1/8 s, shown 1/64 s after it was handed to
+            // the transport, except message 40 (1/16 s). Every fourth period
+            // slot, a second picture is captured while the window is full.
+            for index in 1...80 {
+                let shownAt = 1.0 + Double(index) * 0.125
+                let roundTrip = index == 40 ? 0.0625 : 0.015625
+                window.hold(index, inFlight: 0)
+                _ = window.take()
+                window.sent(at: shownAt - roundTrip)
+                if index % 4 == 0 { window.hold(1000 + index, inFlight: 1) }
+                if let stats = try window.shown(at: shownAt) { lines.append((index, stats)) }
+            }
+        } catch {
+            check(false, "frame stats accounting: \(error)")
+        }
+        check(lines.count == 1 && lines.first?.index == 80,
+              "reports once, on the first frameShown at least 10 s after the period began")
+        if let stats = lines.first?.stats {
+            check(stats.fps == 8 && stats.roundTripMax == 0.0625
+                  && abs(stats.roundTripAverage - (79 * 0.015625 + 0.0625) / 80) < 1e-12 && stats.windowFull == 0.2,
+                  "shown rate, round trip from transport hand-off to frameShown, and window-full share of captured pictures")
+            check(stats.line(receiver: "Desk A")
+                  == "Receiver Desk A: shown 8.0 fps, frame round trip avg 16.2 ms (max 62.5), window full 20%",
+                  "formats the live line as the contract states")
+        }
+        do {
+            // Frames stop for longer than a period: the next frameShown starts a new
+            // period instead of reporting numbers that span the pause.
+            window.hold(2000, inFlight: 0)
+            _ = window.take()
+            window.sent(at: 30.0)
+            check(try window.shown(at: 30.25) == nil, "a frameShown after a pause starts a new period")
+            window.hold(2001, inFlight: 0)
+            _ = window.take()
+            window.sent(at: 31.0)
+            check(try window.shown(at: 31.25) == nil && window.unshown == 0,
+                  "the restarted period reports only after another 10 s")
+        } catch {
+            check(false, "frame stats after a pause: \(error)")
+        }
+        check(FrameStats.unavailableLine(receiver: "Old").contains("frame round-trip numbers are unavailable"),
+              "says why a receiver without frameAck has no round-trip numbers")
     }
 
     static func rememberTests() {

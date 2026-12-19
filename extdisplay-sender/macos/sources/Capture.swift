@@ -163,8 +163,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var framesEncoded: UInt64 = 0
     private var framesDropped: UInt64 = 0
     private var totalEncodeMs = 0.0
-    private var lastStatsLog = 0.0
-    private let logPeriodicStats = ProcessInfo.processInfo.environment["LOCACHY_STATS"] == "1"
+    // Transport queue: the live numbers, at most once per FrameStats.period.
+    private let onStats: ((FrameStats) -> Void)?
     private var activeCodec = "h264"
     private var recovering = false
     private var resetting = false
@@ -194,7 +194,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     init(transport: SecureTransport, panel: Panel,
          hostIDOverride: String? = nil,
          inputCoordinator: InputCoordinator = .shared,
-         inputQueue: DispatchQueue? = nil) {
+         inputQueue: DispatchQueue? = nil,
+         onStats: ((FrameStats) -> Void)? = nil) {
         self.transport = transport
         self.panel = panel
         self.pacer = FramePacer(fps: panel.fps)
@@ -202,6 +203,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         self.hostIDOverride = hostIDOverride
         self.inputCoordinator = inputCoordinator
         self.inputQueue = inputQueue ?? inputCoordinator.queue
+        self.onStats = onStats
     }
 
     private static let displayReconfigurationCallback: CGDisplayReconfigurationCallBack = { _, flags, userInfo in
@@ -669,6 +671,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             startModeWatcher(id: id, initialTarget: activeMode, allowedPointSizes: pointSizes)
             let serialHex = String(format: "0x%08x", claimedSerialNum ?? preferred.serialNum)
             SenderLog.info("Extended display \(id) (\(preferred.name), serial=\(serialHex)) is active at \(activeMode.pointsWide)x\(activeMode.pointsHigh) (cap=\(activeMode.pixelsWide)x\(activeMode.pixelsHigh), out=\(panel.width)x\(panel.height), \(activeCodec), \(panel.identityKey))")
+            if !panel.frameAck { SenderLog.info(FrameStats.unavailableLine(receiver: panel.displayLabel)) }
         } catch {
             await stopAsync("Capture setup failed: \(error)")
             throw error
@@ -1121,9 +1124,14 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     // Transport queue: one frameShown from the receiver. A stray one throws,
     // and the transport closes the session with that reason.
     private func frameShown() throws {
-        let drain: Bool = try lock.withLock {
-            try frames.shown()
-            return !stopped && frames.waiting != nil
+        let now = ProcessInfo.processInfo.systemUptime
+        let (drain, stats): (Bool, FrameStats?) = try lock.withLock {
+            let stats = try frames.shown(at: now)
+            return (!stopped && frames.waiting != nil, stats)
+        }
+        if let stats {
+            SenderLog.info(stats.line(receiver: panel.displayLabel))
+            onStats?(stats)
         }
         if drain {
             sampleQueue.async { [weak self] in
@@ -1212,11 +1220,12 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         guard !stopped, let encoder else { lock.unlock(); return .stopped }
-        if let fresh, frames.hold(fresh) {
+        let inFlight = pacer.inFlightEncodes + pacer.inFlightSends
+        if let fresh, frames.hold(fresh, inFlight: inFlight) {
             framesDropped += 1
         }
         guard frames.waiting != nil else { lock.unlock(); return .idle }
-        guard frames.hasRoom(inFlight: pacer.inFlightEncodes + pacer.inFlightSends) else {
+        guard frames.hasRoom(inFlight: inFlight) else {
             lock.unlock()
             return .windowFull
         }
@@ -1343,8 +1352,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let delivered: Bool
         do {
             delivered = try lock.withLock {
+                let handedOver = ProcessInfo.processInfo.systemUptime
                 let queued = try transport.sendVideo(data)
-                if queued { frames.sent() }
+                if queued { frames.sent(at: handedOver) }
                 return queued
             }
         } catch {
@@ -1374,10 +1384,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     private func finishSend(failed: Bool, skipped: Bool, encodeMs: Double?) {
-        let now = ProcessInfo.processInfo.systemUptime
         var hasPending = false
         var ended = false
-        var statsLine: String?
         lock.lock()
         pacer.finishSend()
         ended = stopped
@@ -1387,19 +1395,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             consecutiveEncodeErrors = 0
             framesEncoded += 1
             totalEncodeMs += encodeMs
-            if logPeriodicStats {
-                if lastStatsLog == 0.0 {
-                    lastStatsLog = now
-                } else if now - lastStatsLog >= 2.0 {
-                    lastStatsLog = now
-                    let avgMs = String(format: "%.1f", totalEncodeMs / Double(framesEncoded))
-                    statsLine = "Session stats: frames=\(framesEncoded) dropped=\(framesDropped) avg_enc=\(avgMs)ms"
-                }
-            }
         }
         hasPending = !ended && !failed && frames.waiting != nil
         lock.unlock()
-        if let statsLine { SenderLog.info(statsLine) }
         if failed && !ended {
             transport.stop("Video encoder failed")
         } else if hasPending {

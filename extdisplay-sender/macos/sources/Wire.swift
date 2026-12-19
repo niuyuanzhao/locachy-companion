@@ -506,12 +506,24 @@ enum ReceiverSession: Equatable {
 // with the next picture taken. When the receiver acknowledges frames
 // (Panel.frameAck), video messages admitted but not yet sent (the caller's
 // `inFlight`) and sent but not yet shown stay within Wire.frameWindow;
-// without acknowledgements only the caller's own limits apply.
+// without acknowledgements only the caller's own limits apply. The window
+// also measures itself (FrameStats), only when a frameShown arrives.
 struct FrameWindow<Picture> {
     let acknowledged: Bool
-    private(set) var unshown = 0
+    // When each unacknowledged video message went to the transport, oldest first.
+    private var sentAt: [TimeInterval] = []
+    var unshown: Int { sentAt.count }
     private(set) var waiting: Picture?
     private(set) var keyframeDue = true
+
+    private struct Period {
+        let start: TimeInterval
+        var shown = 0, captured = 0, waited = 0
+        var roundTripTotal: TimeInterval = 0, roundTripMax: TimeInterval = 0
+    }
+    // Nil until the first frameShown; frames stopping for a whole period end it.
+    private var period: Period?
+    private var lastShown: TimeInterval = 0
 
     init(acknowledged: Bool) { self.acknowledged = acknowledged }
 
@@ -519,9 +531,13 @@ struct FrameWindow<Picture> {
         !acknowledged || inFlight + unshown < Wire.frameWindow
     }
 
-    // Returns true when the picture replaced one that was still waiting.
+    // A newly captured picture; `inFlight` as for hasRoom. Returns true when
+    // it replaced one that was still waiting. A picture that meets a full
+    // window counts as having waited for it.
     @discardableResult
-    mutating func hold(_ picture: Picture) -> Bool {
+    mutating func hold(_ picture: Picture, inFlight: Int) -> Bool {
+        period?.captured += 1
+        if !hasRoom(inFlight: inFlight) { period?.waited += 1 }
         defer { waiting = picture }
         return waiting != nil
     }
@@ -535,18 +551,63 @@ struct FrameWindow<Picture> {
     mutating func discardWaiting() { waiting = nil }
     mutating func requestKeyframe() { keyframeDue = true }
 
-    // One video message went to the transport.
-    mutating func sent() { if acknowledged { unshown += 1 } }
+    // One video message went to the transport at `now`.
+    mutating func sent(at now: TimeInterval) { if acknowledged { sentAt.append(now) } }
 
-    // One frameShown arrived; one that matches no sent video message is a
-    // protocol error that ends the session.
-    mutating func shown() throws {
-        guard unshown > 0 else {
+    // One frameShown arrived at `now`; one that matches no sent video message
+    // is a protocol error that ends the session. Returns the period's numbers
+    // once FrameStats.period has passed since it began, then starts the next.
+    @discardableResult
+    mutating func shown(at now: TimeInterval) throws -> FrameStats? {
+        guard !sentAt.isEmpty else {
             throw SenderError(acknowledged
                 ? "Receiver sent more frameShown messages than video frames"
                 : "Receiver sent frameShown although its hello did not offer frameAck")
         }
-        unshown -= 1
+        let roundTrip = max(0, now - sentAt.removeFirst())
+        defer { lastShown = now }
+        // The first frameShown, or the first after none for a whole period,
+        // starts a period, so numbers never span a pause.
+        guard var current = period, now - lastShown <= FrameStats.period else {
+            period = Period(start: now)
+            return nil
+        }
+        current.shown += 1
+        current.roundTripTotal += roundTrip
+        current.roundTripMax = max(current.roundTripMax, roundTrip)
+        let elapsed = now - current.start
+        guard elapsed >= FrameStats.period else {
+            period = current
+            return nil
+        }
+        period = Period(start: now)
+        return FrameStats(fps: Double(current.shown) / elapsed,
+                          roundTripAverage: current.roundTripTotal / Double(current.shown),
+                          roundTripMax: current.roundTripMax,
+                          windowFull: current.captured == 0 ? 0 : Double(current.waited) / Double(current.captured))
+    }
+}
+
+// One period of live numbers for a receiver that acknowledges frames: pictures
+// shown per second, the round trip from a video message handed to the
+// transport to its frameShown, and the share of captured pictures that waited
+// because the window was full.
+struct FrameStats: Equatable {
+    static let period: TimeInterval = 10
+    let fps: Double
+    let roundTripAverage: TimeInterval
+    let roundTripMax: TimeInterval
+    let windowFull: Double
+
+    var summary: String {
+        String(format: "shown %.1f fps, frame round trip avg %.1f ms (max %.1f), window full %.0f%%",
+               fps, roundTripAverage * 1000, roundTripMax * 1000, windowFull * 100)
+    }
+
+    func line(receiver: String) -> String { "Receiver \(receiver): \(summary)" }
+
+    static func unavailableLine(receiver: String) -> String {
+        "Receiver \(receiver) does not acknowledge frames (no frameAck in its hello); frame round-trip numbers are unavailable"
     }
 }
 

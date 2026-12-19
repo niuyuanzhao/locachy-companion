@@ -283,7 +283,8 @@ final class CodePairingCommand {
         discovery.onChange = { [weak self] receivers in
             guard let self, self.client == nil else { return }
             let peers = PeerStore.shared.all()
-            self.offers = receivers.compactMap { $0.pairingOffer(matching: peers) }
+            // One offer per receiver: its best-ranked endpoint.
+            self.offers = ReceiverRouting.preferred(receivers.compactMap { $0.pairingOffer(matching: peers) })
             // Let other windows on the network appear before choosing.
             if !self.offers.isEmpty && !self.settling {
                 self.settling = true

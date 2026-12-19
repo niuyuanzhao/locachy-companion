@@ -44,6 +44,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let sender: Sender
         let choice: ReceiverChoice
         var state: SessionState
+        // The last period of live frame numbers while active (frameAck receivers).
+        var stats: FrameStats? = nil
 
         var usingStoredCredential: Bool { choice.credential.peer != nil }
     }
@@ -66,7 +68,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if offer != nil { return !pairing }
             return session == nil ? choice != nil : session?.state.action != nil
         }
-        var linkLabel: String? { (session?.choice ?? choice)?.link.kind.label ?? offer?.link.kind.label }
+        var linkLabel: String? { (session?.choice ?? choice)?.rank.label ?? offer?.rank.label }
     }
 
     private struct ReceiverAction {
@@ -114,10 +116,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     // session-code cable connection. Cable first: their LAN offer waits for it to end.
     private var rememberedOverCable: [String: String] = [:]
     private var sessions: [String: ActiveSession] = [:]
-    // The receiver closes this LAN slot after the matching cable authenticates.
+    // A worse-ranked connection being left for a better-ranked endpoint of the
+    // same receiver; the receiver closes it once the new one authenticates.
     // It is not a second candidate and cannot schedule a redial.
-    private var handoffLAN: [String: ActiveSession] = [:]
-    private var pendingCableHello: [String: () -> Void] = [:]
+    private var handoff: [String: ActiveSession] = [:]
+    private var pendingHello: [String: () -> Void] = [:]
     private var rows: [RowItem] = []
     private var selectedKey: String?
     private var lastAutoTried: [String: ReceiverChoice] = [:]
@@ -320,15 +323,16 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         choices = connected + Array(idle.prefix(max(0, 64 - connected.count)))
         let presentKeys = Set(choices.map { $0.peerKey })
 
-        // Pairing state lives as long as the window's advertisement does.
-        let openWindows = advertisements.compactMap { $0.pairingOffer(matching: storedPeers) }
+        // Pairing state lives as long as the window's advertisement does; one
+        // offer per receiver, at its best-ranked endpoint.
+        let openWindows = ReceiverRouting.preferred(advertisements.compactMap { $0.pairingOffer(matching: storedPeers) })
         let openKeys = Set(openWindows.map(\.key))
         pairedOffers.formIntersection(openKeys)
         pairingErrors = pairingErrors.filter { openKeys.contains($0.key) }
         pairingOffers = openWindows.filter { !pairedOffers.contains($0.key) }
 
         // Only transient backoff is per path; authentication refusals stay latched per receiver.
-        for choice in choices where previous[choice.peerKey]?.link.kind != choice.link.kind {
+        for choice in choices where previous[choice.peerKey]?.rank != choice.rank {
             resetRetry(for: choice.peerKey)
         }
         for key in Array(lastAutoTried.keys) where !presentKeys.contains(key) && sessions[key] == nil {
@@ -371,33 +375,37 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
         }
 
-        for choice in choices where choice.link.kind == .cable && previous[choice.peerKey] != choice {
-            upgradeToCable(choice)
+        for choice in choices where previous[choice.peerKey] != choice {
+            moveToBetterEndpoint(choice)
         }
         rebuildRows()
         autoConnectEligible()
     }
 
-    private func upgradeToCable(_ choice: ReceiverChoice) {
+    // Cable, then wired LAN, then wireless LAN: when a better-ranked endpoint of
+    // a connected receiver appears, the connection moves there. A worse one is
+    // dialed only after the better one is gone and its connection has ended.
+    private func moveToBetterEndpoint(_ choice: ReceiverChoice) {
         let key = choice.peerKey
-        guard !terminating, !authFailedKeys.contains(key), handoffLAN[key] == nil,
-              let lan = sessions[key], ReceiverRouting.canDial(choice, beside: lan.choice) else { return }
-        switch lan.state {
+        guard !terminating, !authFailedKeys.contains(key), handoff[key] == nil,
+              let current = sessions[key], ReceiverRouting.canDial(choice, beside: current.choice) else { return }
+        switch current.state {
         case .connecting:
-            // Do not race two handshakes. Normal teardown redials the preferred cable.
-            lan.sender.stop("Receiver advertisement updated")
+            // Do not race two handshakes. Normal teardown redials the preferred endpoint.
+            current.sender.stop("Receiver advertisement updated")
             return
         case .releasing: return // The receiver still needs to see the release.
         case .held, .starting, .active: break
         }
-        // Leave LAN open for the receiver's replaced frame or held-slot EOF.
-        // Keep it out of the primary slot so the existing dial guards still apply.
-        handoffLAN[key] = lan
+        // Leave the old connection open for the receiver's replaced frame or
+        // held-slot EOF. Keep it out of the primary slot so the existing dial
+        // guards still apply.
+        handoff[key] = current
         sessions.removeValue(forKey: key)
         startSession(for: choice)
         if sessions[key] == nil {
-            // Keep the existing LAN slot if opening the cable fails locally.
-            sessions[key] = handoffLAN.removeValue(forKey: key)
+            // Keep the existing connection if opening the better one fails locally.
+            sessions[key] = handoff.removeValue(forKey: key)
         }
     }
 
@@ -543,7 +551,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         let title = NSTextField(labelWithString: "LOCachy Extended Display")
         title.font = .boldSystemFont(ofSize: 19)
-        let note = NSTextField(wrappingLabelWithString: "Connects to LOCachy receivers over Thunderbolt/USB4 or, for paired receivers, on the local network. A cable takes priority over the network for the same receiver.")
+        let note = NSTextField(wrappingLabelWithString: "Connects to LOCachy receivers over Thunderbolt/USB4 or, for paired receivers, on the local network. For the same receiver, a cable takes priority over a wired network, and a wired network over a wireless one.")
         note.textColor = .secondaryLabelColor
 
         let nameColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("receiver"))
@@ -648,7 +656,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         pairingClient?.client.cancel()
         pairingClient = nil
         cancelAllRetries()
-        if sessions.isEmpty && handoffLAN.isEmpty {
+        if sessions.isEmpty && handoff.isEmpty {
             discovery.stop()
             watcher.stop()
             InputCoordinator.shared.shutdown()
@@ -658,7 +666,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         for session in sessions.values {
             session.sender.stop()
         }
-        for session in handoffLAN.values {
+        for session in handoff.values {
             session.sender.stop()
         }
         // Safety timeout: reply even if a session never reports its end.
@@ -753,7 +761,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             case .starting: return "Starting display…"
             case .releasing: return "Disconnecting…"
             case .active(let label):
-                return session.usingStoredCredential ? "Active — \(label) (paired)" : "Active — \(label)"
+                let active = session.usingStoredCredential ? "Active — \(label) (paired)" : "Active — \(label)"
+                return session.stats.map { "\(active) — \($0.summary)" } ?? active
             }
         }
         if let error = item.lastError { return error }
@@ -971,9 +980,9 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func startSession(for choice: ReceiverChoice) {
         let key = choice.peerKey
         guard sessions[key] == nil, !sessions.values.contains(where: { $0.choice.id == choice.id }) else { return }
-        // A parked LAN slot is only allowed during its matching cable upgrade.
-        guard ReceiverRouting.canDial(choice, beside: handoffLAN[key]?.choice),
-              !handoffLAN.values.contains(where: { $0.choice.id == choice.id }) else { return }
+        // A parked connection is only allowed during its move to a better-ranked endpoint.
+        guard ReceiverRouting.canDial(choice, beside: handoff[key]?.choice),
+              !handoff.values.contains(where: { $0.choice.id == choice.id }) else { return }
         cancelRetry(for: key)
         if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
         do {
@@ -994,39 +1003,46 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             }
 
             sender.onHeld = { [weak self, weak sender] showing in
-                if let self, let sender, self.handoffLAN[key]?.sender === sender {
-                    self.handoffLAN[key]?.state = .held(showing)
+                if let self, let sender, self.handoff[key]?.sender === sender {
+                    self.handoff[key]?.state = .held(showing)
                 }
                 guard let self, let sender, self.sessions[key]?.sender === sender else { return }
                 self.sessions[key]?.state = .held(showing)
                 self.established(key)
                 self.rebuildRows()
             }
-            if choice.link.kind == .cable && handoffLAN[key] != nil {
+            if handoff[key] != nil {
                 sender.deliverHello = { [weak self, weak sender] deliver in
                     guard let self, let sender, !self.terminating, self.sessions[key]?.sender === sender else { return }
-                    if self.handoffLAN[key] != nil {
-                        // The receiver may send cable hello before the LAN replaced
-                        // frame arrives. Only the old sender's onEnd opens this gate.
-                        self.pendingCableHello[key] = deliver
+                    if self.handoff[key] != nil {
+                        // The receiver may send this hello before the old connection's
+                        // replaced frame arrives. Only the old sender's onEnd opens this gate.
+                        self.pendingHello[key] = deliver
                     } else {
                         deliver()
                     }
                 }
             }
             sender.onStarting = { [weak self, weak sender] panel in
-                if let self, let sender, self.handoffLAN[key]?.sender === sender {
-                    self.handoffLAN[key]?.state = .starting(panel.displayLabel)
+                if let self, let sender, self.handoff[key]?.sender === sender {
+                    self.handoff[key]?.state = .starting(panel.displayLabel)
                 }
                 guard let self, let sender, self.sessions[key]?.sender === sender else { return }
                 self.sessions[key]?.state = .starting(panel.displayLabel)
+                self.sessions[key]?.stats = nil
                 self.knownDisplayLabels[key] = panel.displayLabel
                 self.established(key)
                 self.rebuildRows()
             }
+            sender.onStats = { [weak self, weak sender] stats in
+                guard let self, let sender, let current = self.sessions[key], current.sender === sender,
+                      current.state.isActive else { return }
+                self.sessions[key]?.stats = stats
+                self.rebuildRows()
+            }
             sender.onActive = { [weak self, weak sender] panel in
-                if let self, let sender, let lan = self.handoffLAN[key], lan.sender === sender, case .starting = lan.state {
-                    self.handoffLAN[key]?.state = .active(panel.displayLabel)
+                if let self, let sender, let parked = self.handoff[key], parked.sender === sender, case .starting = parked.state {
+                    self.handoff[key]?.state = .active(panel.displayLabel)
                 }
                 guard let self, let sender, let active = self.sessions[key],
                       active.sender === sender, case .starting = active.state else { return }
@@ -1041,8 +1057,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 }
             }
             sender.onReleasing = { [weak self, weak sender] in
-                if let self, let sender, self.handoffLAN[key]?.sender === sender {
-                    self.handoffLAN[key]?.state = .releasing
+                if let self, let sender, self.handoff[key]?.sender === sender {
+                    self.handoff[key]?.state = .releasing
                 }
                 guard let self, let sender, self.sessions[key]?.sender === sender else { return }
                 self.sessions[key]?.state = .releasing
@@ -1102,14 +1118,16 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func ended(for key: String, sender: Sender, reason: String, authFailed: Bool, redial: ReceiverSession.Redial?) {
-        if handoffLAN[key]?.sender === sender {
-            handoffLAN.removeValue(forKey: key)
-            let deliver = pendingCableHello.removeValue(forKey: key)
+        if handoff[key]?.sender === sender {
+            handoff.removeValue(forKey: key)
+            let deliver = pendingHello.removeValue(forKey: key)
             // Receiver retired its old slot. Do not redial it or publish the
             // same Mac as a replacement host. onEnd follows capture teardown.
             if !terminating {
                 deliver?()
-            } else if sessions.isEmpty && handoffLAN.isEmpty {
+                // An even better endpoint that appeared during this move moves next.
+                if let preferred = choices.first(where: { $0.peerKey == key }) { moveToBetterEndpoint(preferred) }
+            } else if sessions.isEmpty && handoff.isEmpty {
                 discovery.stop()
                 watcher.stop()
                 replyToTerminate()
@@ -1118,17 +1136,17 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         guard let current = sessions[key], current.sender === sender else { return }
         sessions.removeValue(forKey: key)
-        pendingCableHello.removeValue(forKey: key)
+        pendingHello.removeValue(forKey: key)
         rememberedOverCable.removeValue(forKey: key)
-        // If cable died before the receiver retired LAN, leave the existing
-        // LAN slot as primary. This does not open another network connection.
-        if !terminating, let lan = handoffLAN.removeValue(forKey: key) {
-            sessions[key] = lan
-            SenderLog.info("Cable handoff ended for \(key): \(reason). Keeping the existing network connection until it closes.")
+        // If the better endpoint failed before the receiver retired the old
+        // slot, leave the old connection as primary. This opens nothing new.
+        if !terminating, let parked = handoff.removeValue(forKey: key) {
+            sessions[key] = parked
+            SenderLog.info("Move to the \(current.choice.rank.label) ended for \(key): \(reason). Keeping the existing \(parked.choice.rank.label) connection until it closes.")
         }
         if terminating {
             cancelAllRetries()
-            if sessions.isEmpty && handoffLAN.isEmpty {
+            if sessions.isEmpty && handoff.isEmpty {
                 discovery.stop()
                 watcher.stop()
                 replyToTerminate()
@@ -1418,7 +1436,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if previous[hostID] != current[hostID] {
                 let reason = current[hostID] == nil ? "Pairing credential forgotten" : "Pairing credential updated"
                 sessions[key]?.sender.stop(reason)
-                handoffLAN[key]?.sender.stop(reason)
+                handoff[key]?.sender.stop(reason)
             }
         }
         rematchAdvertisements()

@@ -3,7 +3,33 @@ import Darwin
 import dnssd
 import Foundation
 
-struct ReceiverChoice: Equatable {
+// For one receiver: the cable, then a wired LAN endpoint, then a wireless LAN
+// endpoint (TXT `w=1`). A lower rank is dialed first.
+enum EndpointRank: Int, Comparable {
+    case cable, wiredLAN, wirelessLAN
+
+    init(_ link: LinkKind, wireless: Bool) {
+        self = link == .cable ? .cable : wireless ? .wirelessLAN : .wiredLAN
+    }
+
+    var label: String {
+        switch self {
+        case .cable: return "cable"
+        case .wiredLAN: return "wired network"
+        case .wirelessLAN: return "wireless network"
+        }
+    }
+
+    static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
+}
+
+// One endpoint of a receiver: `receiverKey` names the receiver across its endpoints.
+protocol RankedEndpoint {
+    var receiverKey: String { get }
+    var rank: EndpointRank { get }
+}
+
+struct ReceiverChoice: Equatable, RankedEndpoint {
     enum Credential: Equatable {
         case paired(StoredPeer)
         case session(String)
@@ -35,36 +61,41 @@ struct ReceiverChoice: Equatable {
     let address: String
     let port: UInt16
     let credential: Credential
+    let rank: EndpointRank
 
     var id: String { "\(link.index)/\(name)" }
     var peerKey: String { credential.peer.map { Self.pairedKey($0.hostID) } ?? "instance:\(name)" }
+    var receiverKey: String { peerKey }
     static func pairedKey(_ hostID: String) -> String { "paired:\(hostID)" }
 }
 
-// Stable discovery order breaks ties within a link kind. A LAN offer never
-// hides a cable offer for the same receiver or displaces one within the dial cap.
+// One endpoint per receiver, the best-ranked one; stable discovery order breaks
+// ties and orders receivers within a rank. A worse-ranked offer never hides a
+// better one for the same receiver or displaces one within the dial cap.
 enum ReceiverRouting {
-    static func preferred(_ offers: [ReceiverChoice]) -> [ReceiverChoice] {
-        var best: [String: ReceiverChoice] = [:]
+    static func preferred<Endpoint: RankedEndpoint>(_ offers: [Endpoint]) -> [Endpoint] {
+        var best: [String: Endpoint] = [:]
         var order: [String] = []
         for offer in offers {
-            let key = offer.peerKey
+            let key = offer.receiverKey
             if let previous = best[key] {
-                guard previous.link.kind == .lan && offer.link.kind == .cable else { continue }
+                guard offer.rank < previous.rank else { continue }
             } else {
                 order.append(key)
             }
             best[key] = offer
         }
-        let selected = order.compactMap { best[$0] }
-        return selected.filter { $0.link.kind == .cable } + selected.filter { $0.link.kind == .lan }
+        return order.enumerated().compactMap { index, key in best[key].map { (index, $0) } }
+            .sorted { ($0.1.rank, $0.0) < ($1.1.rank, $1.0) }
+            .map(\.1)
     }
 
-    // Only a cable upgrade may overlap a connection. The receiver retires the
-    // old LAN slot once the cable authenticates.
+    // Only a move to a better-ranked endpoint of the same paired receiver may
+    // overlap a connection. The receiver retires the old slot once the new
+    // one authenticates.
     static func canDial(_ offer: ReceiverChoice, beside current: ReceiverChoice?) -> Bool {
         guard let current else { return true }
-        return current.peerKey == offer.peerKey && current.link.kind == .lan && offer.link.kind == .cable
+        return current.peerKey == offer.peerKey && offer.rank < current.rank
             && current.credential == offer.credential && offer.credential.peer != nil
     }
 }
@@ -75,19 +106,25 @@ struct DiscoveryAdvertisement: Equatable {
     let code: String?
     // The receiver name of an open pairing window (LAN `pair=1`); unverified.
     var pairName: String? = nil
+    // A LAN publication on the receiver's wireless interface (`w=1`).
+    var wireless = false
 }
 
 // An open pairing window on a LAN receiver that holds no credential of ours.
 // The name comes from unauthenticated TXT data until the pairing succeeds.
-struct PairingOffer: Equatable {
+struct PairingOffer: Equatable, RankedEndpoint {
     let instance: String
     let link: ReceiverLink
     let address: String
     let nonce: Data
     let receiverName: String
+    let rank: EndpointRank
 
-    // Derived from the mDNS instance, never from a stored peer.
-    var key: String { "pair:\(link.index)/\(instance)" }
+    // One receiver's publications (wired and wireless under different instance
+    // names, on any link) share the offer's nonce; never derived from a stored
+    // peer or from an instance name.
+    var key: String { "pair:\(Wire.hex(nonce))" }
+    var receiverKey: String { key }
 }
 
 // Keep even currently unmatched advertisements so changing the credential
@@ -98,11 +135,13 @@ struct ResolvedReceiver {
     let address: String
     let advertisement: DiscoveryAdvertisement
 
+    var rank: EndpointRank { EndpointRank(link.kind, wireless: advertisement.wireless) }
+
     func pairingOffer(matching peers: [StoredPeer]) -> PairingOffer? {
         guard link.kind == .lan, let receiverName = advertisement.pairName,
               !peers.contains(where: { $0.matches(advertisement) }) else { return nil }
         return PairingOffer(instance: name, link: link, address: address, nonce: advertisement.nonce,
-                            receiverName: receiverName)
+                            receiverName: receiverName, rank: rank)
     }
 
     func choice(matching peers: [StoredPeer]) -> ReceiverChoice? {
@@ -114,7 +153,8 @@ struct ResolvedReceiver {
         } else {
             return nil
         }
-        return ReceiverChoice(name: name, link: link, address: address, port: DiscoveryProfile.port, credential: credential)
+        return ReceiverChoice(name: name, link: link, address: address, port: DiscoveryProfile.port,
+                              credential: credential, rank: rank)
     }
 }
 
@@ -123,10 +163,14 @@ enum DiscoveryProfile {
     static let domain = "local."
     static let port: UInt16 = 27183
     private static let tagKeys = ["t0", "t1", "t2"]
-    private static let allowedTXTKeys = Set(["pv", "n", "code", "pair", "name"] + tagKeys)
+    // `w=1` marks a LAN publication on the receiver's wireless interface, made
+    // under its own instance and host name; absent means wired, and the cable
+    // never carries it (extdisplay-broker-protocol.h).
+    static let wirelessKey = "w"
+    private static let allowedTXTKeys = Set(["pv", "n", "code", "pair", "name", wirelessKey] + tagKeys)
     private static let tagsPerField = 15
     private static let maxTags = 32
-    // Three 240-character tag fields plus pv, nonce, code, pair, name and DNS-SD length bytes.
+    // Three 240-character tag fields plus pv, nonce, code, pair, name, w and DNS-SD length bytes.
     static let maxTXTBytes = 1024
 
     static func validName(_ name: String) -> Bool {
@@ -148,6 +192,7 @@ enum DiscoveryProfile {
             guard pair.count == 2 else { return nil }
             let key = pair[0].lowercased() // DNS-SD TXT keys are case-insensitive.
             guard allowedTXTKeys.contains(key), fields[key] == nil else { return nil }
+            if key == wirelessKey, link != .lan || pair[1] != "1" { return nil }
             // Retain the key for duplicate detection, but never parse or save a
             // LAN code, and never offer pairing over the cable.
             let ignored = link == .lan ? key == "code" : key == "pair" || key == "name"
@@ -184,7 +229,8 @@ enum DiscoveryProfile {
             guard var decoded = try? PeerStore.decodePSK(code) else { return nil }
             decoded.resetBytes(in: 0..<decoded.count)
         }
-        return DiscoveryAdvertisement(nonce: nonce, tags: tags, code: code, pairName: pairName)
+        return DiscoveryAdvertisement(nonce: nonce, tags: tags, code: code, pairName: pairName,
+                                      wireless: fields[wirelessKey] != nil)
     }
 
     static func address(_ source: sockaddr_in6, on index: UInt32) -> String? {
