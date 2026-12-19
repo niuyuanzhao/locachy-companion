@@ -4,6 +4,7 @@
 // it would post through an injected sink.
 import CoreGraphics
 import CoreMedia
+import CryptoKit
 import Foundation
 
 final class Recorder {
@@ -45,9 +46,15 @@ enum ProtocolTests {
     static func main() {
         panelTests()
         frameTests()
+        lobbyTests()
+        frameWindowTests()
+        rememberTests()
         annexBTests()
         inputTests()
         pairingTests()
+        pairingDigitTests()
+        nameTests()
+        pairingWireTests()
         scrollSemanticTests()
         modifierTransitionTests()
         modifierRepeatTests()
@@ -197,6 +204,413 @@ enum ProtocolTests {
         } catch {
             check(false, "frames a 5 MiB video payload cleanly: \(error)")
         }
+    }
+
+    static func lobbyTests() {
+        func object(_ json: String) throws -> [String: Any] { try Wire.object(Data(json.utf8)) }
+        let waiting = #"{"type":"held","showing":""}"#
+        let showingA = #"{"type":"held","showing":"Host \"A\""}"#
+        let showingB = #"{"type":"held","showing":"Host B"}"#
+        let replaced = #"{"type":"replaced","by":"Host B"}"#
+        do {
+            var session = ReceiverSession.greeting
+            check(!session.send(.request) && !session.send(.release), "sends neither lobby command before the greeting")
+            let first = try session.receive(object(waiting))
+            check(first == .held(showing: "") && !session.isActive, "accepts an empty held greeting without starting a session")
+            let update = try session.receive(object(showingA))
+            check(update == .held(showing: "Host \"A\"") && session == .held(showing: "Host \"A\""),
+                  "updates the displayed name on the same held connection and unescapes JSON")
+            check(!session.send(.release) && session.send(.request) && !session.isActive,
+                  "only permits request while held and waits for hello")
+            let panel = try hello(receiverHello)
+            let start = try session.receive(object(receiverHello))
+            check(start == .start(panel) && session.isActive && !session.send(.request),
+                  "starts a normal session when hello follows held")
+            let replacement = try session.receive(object(replaced))
+            check(replacement == .redial(.replaced(by: "Host B")) && session == .ended,
+                  "reports replacement as a quiet end with redial and the new host name")
+            session = .greeting
+            let heldAgain = try session.receive(object(showingB))
+            check(heldAgain == .held(showing: "Host B") && !session.isActive, "a new connection after replacement can stay held")
+
+            session = .greeting
+            let direct = try session.receive(object(receiverHello))
+            check(direct == .start(panel), "still starts on hello as the first frame")
+            // Wire state is per TLS connection: hello on the cable can arrive
+            // before replacement arrives on LAN, with no change to lobby rules.
+            var lan = ReceiverSession.greeting
+            var cable = ReceiverSession.greeting
+            let hostID = "0123456789abcdef0123456789abcdef"
+            let lanStart = try lan.receive(object(receiverHello), storedHostID: hostID)
+            let cableHeld = try cable.receive(object(showingA), storedHostID: hostID)
+            let cableStart = try cable.receive(object(receiverHello), storedHostID: hostID)
+            let lanEnd = try lan.receive(object(#"{"type":"replaced","by":"Host A"}"#), storedHostID: hostID)
+            check(cableHeld == .held(showing: "Host \"A\"") && lanStart == cableStart
+                  && lanEnd == .redial(.replaced(by: "Host A")) && lan == .ended
+                  && cable.isActive && !cable.send(.request) && cable.send(.release),
+                  "same-host LAN replacement leaves the cable session independent and preserves the paired panel")
+            let anonymous = try session.receive(object(#"{"type":"replaced","by":""}"#))
+            check(anonymous == .redial(.replaced(by: "")), "accepts an unnamed replacement host")
+            for firstProgress in [ReceiverSession.ReleaseProgress.sent, .peerClosed] {
+                session = .active(panel)
+                check(session.send(.release) && !session.isActive && !session.send(.release) && !session.send(.request),
+                      "permits one release and stops session traffic while disconnecting")
+                let secondProgress: ReceiverSession.ReleaseProgress = firstProgress == .sent ? .peerClosed : .sent
+                check(session.releaseProgress(firstProgress) == nil && session.releaseProgress(secondProgress) == .released
+                      && session == .ended, "redials after release send completion and peer closure in either order")
+                session = .greeting
+                let released = try session.receive(object(waiting))
+                check(released == .held(showing: "") && !session.isActive, "a new connection after release can stay held")
+            }
+
+            for (command, exact) in [(LobbyCommand.request, #"{"type":"request"}"#), (.release, #"{"type":"release"}"#)] {
+                let frame = try Wire.frame(command.payload)
+                check(frame == Data([0, 0, 0, 18]) + Data(exact.utf8), "encodes exactly one compact \(command) frame")
+            }
+            check(LobbyCommand.rememberName("Desk \"A\"\\").payload
+                  == Data(#"{"type":"remember-name","name":"Desk \"A\"\\"}"#.utf8),
+                  "encodes remember-name in the documented key order with JSON escapes")
+            for json in [#"{"type":"held"}"#, #"{"type":"held","showing":null}"#, #"{"type":"held","showing":42}"#,
+                         #"{"type":"held","showing":"A","by":"B"}"#, #"{"type":"held","showing":"A\nB"}"#,
+                         "{\"type\":\"held\",\"showing\":\"\(String(repeating: "x", count: 65))\"}"] {
+                expectThrow("rejects malformed held: \(json)") {
+                    var state = ReceiverSession.greeting
+                    _ = try state.receive(object(json))
+                }
+            }
+            for json in [#"{"type":"replaced"}"#, #"{"type":"replaced","by":false}"#,
+                         #"{"type":"replaced","by":["A"]}"#, #"{"type":"replaced","by":"A","showing":"B"}"#] {
+                expectThrow("rejects malformed replaced: \(json)") {
+                    var state = ReceiverSession.active(panel)
+                    _ = try state.receive(object(json))
+                }
+            }
+            expectThrow("rejects replacement before hello") {
+                var state = ReceiverSession.held(showing: "")
+                _ = try state.receive(object(replaced))
+            }
+            expectThrow("rejects held in an active session") {
+                var state = ReceiverSession.active(panel)
+                _ = try state.receive(object(waiting))
+            }
+            expectThrow("rejects input as the first frame") {
+                var state = ReceiverSession.greeting
+                _ = try state.receive(object(#"{"type":"pointer","x":0.5,"y":0.5}"#))
+            }
+            expectThrow("rejects ping while held instead of replying") {
+                var state = ReceiverSession.held(showing: "")
+                _ = try state.receive(object(#"{"type":"ping"}"#))
+            }
+        } catch {
+            check(false, "lobby flow: \(error)")
+        }
+    }
+
+    static let grantHost = "0123456789abcdef0123456789abcdef"
+    static let grantPeer = "00112233445566778899aabbccddeeff"
+    static let grantPSK = "ffffffffffffffffffffffffffffffff"
+
+    // Receiver-paced video: the hello flag, frameShown routing and the window
+    // accounting the capture path runs under its lock.
+    static func frameWindowTests() {
+        func object(_ json: String) throws -> [String: Any] { try Wire.object(Data(json.utf8)) }
+        func withFrameAck(_ value: String) -> String {
+            receiverHello.replacingOccurrences(of: #""extendedOnly":true"#, with: #""frameAck":\#(value),"extendedOnly":true"#)
+        }
+        let shown = #"{"type":"frameShown"}"#
+        check(Wire.frameWindow == 2, "the frame window is two video messages (EXTDISPLAY_FRAME_WINDOW)")
+        do {
+            let paced = try hello(withFrameAck("true"))
+            let unpaced = try hello(receiverHello)
+            let declined = try hello(withFrameAck("false"))
+            check(paced.frameAck && !unpaced.frameAck && !declined.frameAck,
+                  "reads frameAck from the receiver hello; absent or false keeps unpaced video")
+            var session = ReceiverSession.greeting
+            _ = try session.receive(object(withFrameAck("true")))
+            let event = try session.receive(object(shown))
+            check(event == .frameShown && session.isActive, "routes frameShown in an active session to the frame window")
+            expectThrow("rejects frameShown with an extra field") {
+                _ = try session.receive(object(#"{"type":"frameShown","t":1}"#))
+            }
+        } catch {
+            check(false, "frameAck hello and frameShown routing: \(error)")
+        }
+        expectThrow("rejects a non-boolean frameAck") { _ = try hello(withFrameAck("1")) }
+        expectThrow("rejects frameShown before hello") {
+            var session = ReceiverSession.greeting
+            _ = try session.receive(object(shown))
+        }
+
+        // The capture path: a new picture is held, and taken for encoding only
+        // while the window has room; frames still encoding are `inFlight`.
+        var window = FrameWindow<Int>(acknowledged: true)
+        var sent: [(picture: Int, keyframe: Bool)] = []
+        func offer(_ picture: Int?) {
+            if let picture { window.hold(picture) }
+            guard window.hasRoom(inFlight: 0), let next = window.take() else { return }
+            window.sent()
+            sent.append(next)
+        }
+        offer(1)
+        offer(2)
+        for picture in 3...5 { offer(picture) }
+        check(sent.map(\.picture) == [1, 2] && window.unshown == 2 && !window.hasRoom(inFlight: 0),
+              "sends exactly two video messages, then nothing while neither is acknowledged")
+        check(sent.map(\.keyframe) == [true, false], "the first video message is a keyframe")
+        window.requestKeyframe()
+        check(window.hold(6) && window.waiting == 6, "a newer picture replaces the waiting one while the window is full")
+        do {
+            try window.shown()
+            check(window.hasRoom(inFlight: 0) && !window.hasRoom(inFlight: 1),
+                  "one frameShown opens one slot, and a frame still encoding fills it")
+            offer(nil)
+            check(sent.count == 3 && sent.last?.picture == 6, "the acknowledged slot sends the newest picture, not a stale one")
+            check(sent.last?.keyframe == true, "a keyframe request made while the window was full rides with the next send")
+            offer(nil)
+            check(sent.count == 3 && !window.hasRoom(inFlight: 0), "each frameShown releases exactly one video message")
+            try window.shown()
+            offer(7)
+            check(sent.last?.picture == 7 && sent.last?.keyframe == false, "the carried keyframe request is spent once")
+            try window.shown()
+            try window.shown()
+            check(window.unshown == 0, "one frameShown per video message balances the window")
+        } catch {
+            check(false, "frame window accounting: \(error)")
+        }
+        do {
+            try window.shown()
+            check(false, "a frameShown with no unacknowledged video message is a protocol error")
+        } catch {
+            check("\(error)".contains("more frameShown messages than video frames"),
+                  "a frameShown with no unacknowledged video message is a protocol error with its reason")
+        }
+
+        var unpacedWindow = FrameWindow<Int>(acknowledged: false)
+        for picture in 1...5 {
+            unpacedWindow.hold(picture)
+            _ = unpacedWindow.take()
+            unpacedWindow.sent()
+        }
+        check(unpacedWindow.hasRoom(inFlight: 2) && unpacedWindow.unshown == 0,
+              "without frameAck the window never holds video back (today's behaviour)")
+        do {
+            try unpacedWindow.shown()
+            check(false, "frameShown without frameAck is a protocol error")
+        } catch {
+            check("\(error)".contains("did not offer frameAck"), "frameShown without frameAck is a protocol error with its reason")
+        }
+    }
+
+    static func rememberTests() {
+        func object(_ json: String) throws -> [String: Any] { try Wire.object(Data(json.utf8)) }
+        func rememberedJSON(host: String = grantHost, peer: String = grantPeer, psk: String = grantPSK,
+                            name: String = #"Desk \"A\""#) -> String {
+            #"{"type":"remembered","host":"\#(host)","peer":"\#(peer)","psk":"\#(psk)","name":"\#(name)"}"#
+        }
+        let remember = #"{"type":"remember"}"#
+        let remembered = rememberedJSON()
+        do {
+            var session = ReceiverSession.greeting
+            _ = try session.receive(object(#"{"type":"held","showing":""}"#))
+            check(!session.send(.rememberName("Mac")), "sends remember-name only after the receiver asked")
+            let asked = try session.receive(object(remember))
+            check(asked == .remember && session == .remembering(showing: "", named: false),
+                  "a held session-code connection accepts remember")
+            let update = try session.receive(object(#"{"type":"held","showing":"Host B"}"#))
+            check(update == .held(showing: "Host B") && session == .remembering(showing: "Host B", named: false),
+                  "a held update keeps the pending remember")
+            check(session.send(.request) && !session.send(.release), "request stays allowed while the receiver decides")
+            check(session.send(.rememberName("Mac")) && !session.send(.rememberName("Mac")),
+                  "sends remember-name exactly once")
+            let stored = try session.receive(object(remembered))
+            if case .remembered(let result) = stored {
+                check(result.hostID == grantHost && result.peerID == grantPeer
+                      && result.psk == Data(repeating: 0xff, count: 16) && result.name == "Desk \"A\""
+                      && session == .held(showing: "Host B"),
+                      "parses remembered and returns to held")
+            } else {
+                check(false, "parses remembered and returns to held")
+            }
+            var declined = ReceiverSession.held(showing: "")
+            _ = try declined.receive(object(remember))
+            _ = declined.send(.rememberName("Mac"))
+            let panel = try hello(receiverHello)
+            let start = try declined.receive(object(receiverHello))
+            check(start == .start(panel) && declined.isActive, "hello after remember-name starts the session (declined or chosen)")
+        } catch {
+            check(false, "remember flow: \(error)")
+        }
+        expectThrow("rejects remember on a paired connection") {
+            var state = ReceiverSession.held(showing: "")
+            _ = try state.receive(object(remember), storedHostID: grantHost)
+        }
+        expectThrow("rejects remember before held") {
+            var state = ReceiverSession.greeting
+            _ = try state.receive(object(remember))
+        }
+        expectThrow("rejects remember with extra fields") {
+            var state = ReceiverSession.held(showing: "")
+            _ = try state.receive(object(#"{"type":"remember","name":"x"}"#))
+        }
+        expectThrow("rejects a second remember while one is pending") {
+            var state = ReceiverSession.remembering(showing: "", named: true)
+            _ = try state.receive(object(remember))
+        }
+        expectThrow("rejects remembered before remember-name") {
+            var state = ReceiverSession.remembering(showing: "", named: false)
+            _ = try state.receive(object(remembered))
+        }
+        expectThrow("rejects remembered without remember") {
+            var state = ReceiverSession.held(showing: "")
+            _ = try state.receive(object(remembered))
+        }
+        for (json, reason) in [(rememberedJSON(psk: "ffff"), "a short PSK"),
+                               (rememberedJSON(psk: grantPSK.uppercased()), "an uppercase PSK"),
+                               (rememberedJSON(peer: grantPeer.uppercased()), "an uppercase peer id"),
+                               (rememberedJSON(peer: "0011"), "a short peer id"),
+                               (rememberedJSON(host: "short"), "a short host id"),
+                               (rememberedJSON(name: ""), "an empty name"),
+                               (rememberedJSON(name: String(repeating: "n", count: 65)), "a 65-byte name")] {
+            expectThrow("rejects remembered with \(reason)") {
+                var state = ReceiverSession.remembering(showing: "", named: true)
+                _ = try state.receive(object(json))
+            }
+        }
+        expectThrow("rejects remembered with an extra field") {
+            var state = ReceiverSession.remembering(showing: "", named: true)
+            _ = try state.receive(object(remembered.replacingOccurrences(of: "{\"type\"", with: "{\"extra\":\"1\",\"type\"")))
+        }
+    }
+
+    static func pairingDigitTests() {
+        let expected = Array("12345678".utf8)
+        for text in ["1234 5678", "12345678", " 1234 5678\n", "1234\t5678\r\n"] {
+            check((try? PairingCode.pairingDigits(text)) == expected, "accepts the pairing code as \(text.debugDescription)")
+        }
+        for text in ["1234-5678", "1234567", "123456789", "abcd efgh", "", "\u{FF11}234 5678"] {
+            expectThrow("refuses the pairing code \(text.debugDescription)") { _ = try PairingCode.pairingDigits(text) }
+        }
+    }
+
+    static func nameTests() {
+        check(Wire.localName("Studio Mac") == "Studio Mac", "keeps a printable ASCII computer name")
+        check(Wire.localName("  Two   spaces  ") == "Two spaces", "collapses and trims spaces in the computer name")
+        check(Wire.localName(nil) == "Mac" && Wire.localName("") == "Mac" && Wire.localName("\u{1F5A5}\u{FE0F}") == "Mac",
+              "falls back to Mac when nothing printable is left")
+        check(Wire.localName("Zo\u{EB}\u{2019}s MacBook") == "Zoe's MacBook", "transliterates accents and typographic quotes")
+        check(Wire.localName(String(repeating: "a", count: 100)) == String(repeating: "a", count: 64),
+              "limits the computer name to 64 bytes")
+        check(Wire.localName("Tab\there") == "Tabhere", "drops control characters")
+        check(Wire.wireName("Desk", allowEmpty: false) == "Desk" && Wire.wireName("", allowEmpty: false) == nil
+              && Wire.wireName("", allowEmpty: true) == "" && Wire.wireName("Caf\u{E9}", allowEmpty: false) == nil
+              && Wire.wireName(String(repeating: "n", count: 65), allowEmpty: false) == nil && Wire.wireName(7, allowEmpty: true) == nil,
+              "accepts only 1-64 printable ASCII wire names")
+    }
+
+    static func pairingWireTests() {
+        func hexData(_ text: String) -> Data { Wire.decodeHex(text) ?? Data() }
+        func bytes(_ key: SymmetricKey) -> Data { key.withUnsafeBytes { Data($0) } }
+        // RFC 5869 A.1 (HKDF-SHA256): T(1) is the first 32 bytes of the 42-byte OKM.
+        let rfc = PairingWire.deriveKey(secret: Data(repeating: 0x0b, count: 22), salt: Data(0...12),
+                                        info: Data(0xf0...0xf9))
+        check(bytes(rfc) == hexData("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"),
+              "derives HKDF-SHA256 keys matching RFC 5869 A.1")
+        let nonce = Data(0xf0...0xff)
+        let nonceHex = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+        check(PairingWire.context(nonce: nonce) == Data("locachy-extdisplay-pair-v1".utf8) + nonce,
+              "uses the label followed by the advertisement nonce as SPAKE2+ context")
+        let shareP = Data([0x04] + [UInt8](repeating: 0x11, count: 64))
+        do {
+            let frame = try PairingWire.pairFrame(nonce: nonce, share: shareP)
+            let text = #"{"type":"pair","n":"\#(nonceHex)","share":"04\#(String(repeating: "11", count: 64))"}"#
+            check(frame == Data([0, 0, 0, UInt8(text.utf8.count)]) + Data(text.utf8),
+                  "builds the pair frame in the documented key order with lowercase hex")
+        } catch {
+            check(false, "builds the pair frame: \(error)")
+        }
+        let shareV = String(repeating: "22", count: 65)
+        let confirmV = String(repeating: "33", count: 32)
+        let verify = #"{"type":"pair-verify","share":"\#(shareV)","confirm":"\#(confirmV)"}"#
+        check((try? PairingWire.reply(Data(verify.utf8), shareSize: 65, confirmSize: 32))
+              == .verify(share: Data(repeating: 0x22, count: 65), confirm: Data(repeating: 0x33, count: 32)),
+              "parses pair-verify into shareV and confirmV")
+        for (reason, failure) in [("closed", PairingFailure.windowClosed), ("stale", .windowClosed), ("busy", .busy)] {
+            let refused = #"{"type":"pair-refused","reason":"\#(reason)"}"#
+            check((try? PairingWire.reply(Data(refused.utf8), shareSize: 65, confirmSize: 32)) == .refused(failure),
+                  "maps pair-refused \(reason) to \"\(failure)\"")
+        }
+        for (json, reason) in [
+            (#"{"type":"pair-refused","reason":"limit"}"#, "an unknown refusal reason"),
+            (verify.replacingOccurrences(of: shareV, with: String(shareV.dropLast(2))), "a short shareV"),
+            (verify.replacingOccurrences(of: confirmV, with: String(repeating: "3A", count: 32)), "uppercase hex"),
+            (verify.replacingOccurrences(of: "{\"type\"", with: "{\"x\":\"1\",\"type\""), "an extra field"),
+            (#"{"type":"pair-done","box":"00"}"#, "pair-done before pair-confirm"),
+        ] {
+            expectThrow("rejects pair-verify with \(reason)") {
+                _ = try PairingWire.reply(Data(json.utf8), shareSize: 65, confirmSize: 32)
+            }
+        }
+
+        let secret = Data(1...32)
+        let keys = PairingWire.keys(sharedSecret: secret, nonce: nonce)
+        check(bytes(keys.c2s) != bytes(keys.s2c) && bytes(keys.c2s).count == 32,
+              "derives distinct 32-byte keys for each direction")
+        do {
+            let frame = try PairingWire.confirmFrame(confirm: Data(repeating: 0x44, count: 32), name: "Studio \"Mac\"", key: keys.c2s)
+            let object = try Wire.object(Data(frame.dropFirst(4)))
+            let box = object["box"] as? String ?? ""
+            let plain = Data(#"{"name":"Studio \"Mac\""}"#.utf8)
+            check(object.count == 3 && object["type"] as? String == "pair-confirm"
+                  && object["confirm"] as? String == String(repeating: "44", count: 32)
+                  && box.utf8.count == (plain.count + 16) * 2,
+                  "builds pair-confirm with confirmP and a sealed name box")
+            check((try? PairingWire.open(box, key: keys.c2s, type: "pair-confirm")) == plain,
+                  "opens the sealed name box with the c2s key and the frame type as AAD")
+            let sealed = hexData(box)
+            let manual = try ChaChaPoly.SealedBox(nonce: ChaChaPoly.Nonce(data: Data(count: 12)),
+                                                  ciphertext: sealed.prefix(sealed.count - 16), tag: sealed.suffix(16))
+            check((try? ChaChaPoly.open(manual, using: keys.c2s, authenticating: Data("pair-confirm".utf8))) == plain,
+                  "seals with an all-zero nonce as hex(ciphertext || tag)")
+            expectThrow("refuses the name box under the s2c key") { _ = try PairingWire.open(box, key: keys.s2c, type: "pair-confirm") }
+            expectThrow("refuses the name box under another frame type") { _ = try PairingWire.open(box, key: keys.c2s, type: "pair-done") }
+            let flipped = String(box.dropLast()) + (box.hasSuffix("0") ? "1" : "0")
+            expectThrow("refuses a modified box") { _ = try PairingWire.open(flipped, key: keys.c2s, type: "pair-confirm") }
+        } catch {
+            check(false, "pair-confirm round trip: \(error)")
+        }
+
+        func done(_ inner: String, key: SymmetricKey) throws -> Data {
+            Wire.compactJSON(["type": "pair-done", "box": try PairingWire.seal(Data(inner.utf8), key: key, type: "pair-done")])
+        }
+        let paired = #"{"result":"paired","host":"\#(grantHost)","peer":"\#(grantPeer)","psk":"\#(grantPSK)","name":"Desk"}"#
+        do {
+            if case .paired(let result)? = try? PairingWire.outcome(try done(paired, key: keys.s2c), key: keys.s2c) {
+                check(result.hostID == grantHost && result.peerID == grantPeer && result.name == "Desk"
+                      && result.psk == Data(repeating: 0xff, count: 16), "opens a paired result")
+            } else {
+                check(false, "opens a paired result")
+            }
+            check((try? PairingWire.outcome(try done(#"{"result":"declined"}"#, key: keys.s2c), key: keys.s2c)) == .declined,
+                  "opens a declined result")
+            let wrongKey = try done(paired, key: keys.c2s)
+            expectThrow("refuses pair-done sealed with the c2s key") { _ = try PairingWire.outcome(wrongKey, key: keys.s2c) }
+            let extra = try done(#"{"result":"declined","name":"x"}"#, key: keys.s2c)
+            expectThrow("refuses a declined result with extra fields") { _ = try PairingWire.outcome(extra, key: keys.s2c) }
+            let noHost = try done(paired.replacingOccurrences(of: grantHost, with: "short"), key: keys.s2c)
+            expectThrow("refuses a paired result with an invalid host") { _ = try PairingWire.outcome(noHost, key: keys.s2c) }
+        } catch {
+            check(false, "pair-done fixtures: \(error)")
+        }
+
+        var reader = FrameReader(limit: PairingWire.maxFrame)
+        expectThrow("refuses pairing frames above 1024 bytes") {
+            try reader.feed(Data([0, 0, 4, 1]) + Data(repeating: 0x20, count: 1025)) { _ in }
+        }
+        check(PairingFailure.wrongCode.description == "The code did not match"
+              && PairingFailure.refused(receiver: "Desk").description == "Desk refused the pairing"
+              && PairingFailure.windowClosed.description == "The pairing window on the receiver closed"
+              && PairingFailure.busy.description == "Another host is pairing; try again",
+              "words pairing failures as the Mac shows them")
     }
 
     static func annexBTests() {

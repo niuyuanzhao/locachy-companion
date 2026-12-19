@@ -102,21 +102,22 @@ private final class VirtualDisplayCoordinator {
         }.value
     }
 
-    private static func waitUntilOffline(_ targets: [CGDirectDisplayID]) async {
+    fileprivate static func waitUntilOffline(_ targets: [CGDirectDisplayID]) async {
         guard !targets.isEmpty else { return }
         let targetSet = Set(targets)
         for _ in 0..<30 {
             var count: UInt32 = 0
-            CGGetOnlineDisplayList(0, nil, &count)
-            var online = [CGDirectDisplayID](repeating: 0, count: Int(count))
-            if count > 0 {
-                CGGetOnlineDisplayList(count, &online, &count)
+            if CGGetOnlineDisplayList(0, nil, &count) == .success {
+                var online = [CGDirectDisplayID](repeating: 0, count: Int(count))
+                if count == 0 || (CGGetOnlineDisplayList(count, &online, &count) == .success
+                                 && targetSet.isDisjoint(with: online.prefix(Int(count)))) {
+                    return
+                }
             }
-            if targetSet.isDisjoint(with: online.prefix(Int(count))) {
-                return
-            }
-            try? await Task.sleep(for: .milliseconds(50))
+            // Teardown must finish even when called by a cancelled capture start.
+            await Task { try? await Task.sleep(for: .milliseconds(50)) }.value
         }
+        SenderLog.info("WindowServer did not confirm the old virtual display was offline before the teardown deadline")
     }
 }
 
@@ -145,15 +146,18 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var capsSyncNegotiated: Bool { panel.supportedInput.contains("capsLock") }
     private var screenStateNegotiated: Bool { panel.supportedInput.contains("screenState") }
     private var refineTimer: DispatchSourceTimer?
-    private var pendingImage: CVImageBuffer?
-    private var pendingPts: CMTime = .invalid
+    private struct CapturedPicture {
+        let image: CVImageBuffer
+        let pts: CMTime
+    }
+    // Under `lock`: the waiting picture, keyframe request and receiver window.
+    private var frames: FrameWindow<CapturedPicture>
     private var stopped = false
     var isStopped: Bool {
         lock.lock()
         defer { lock.unlock() }
         return stopped
     }
-    private var needsKeyframe = true
     private var pacer: FramePacer
     private var cachedScrollScale = 1.0
     private var framesEncoded: UInt64 = 0
@@ -194,6 +198,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         self.transport = transport
         self.panel = panel
         self.pacer = FramePacer(fps: panel.fps)
+        self.frames = FrameWindow(acknowledged: panel.frameAck)
         self.hostIDOverride = hostIDOverride
         self.inputCoordinator = inputCoordinator
         self.inputQueue = inputQueue ?? inputCoordinator.queue
@@ -408,10 +413,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             self.refineTimer?.cancel()
             self.refineTimer = nil
         }
-        lock.withLock {
-            pendingImage = nil
-            pendingPts = .invalid
-        }
+        lock.withLock { frames.discardWaiting() }
         display = nil
         if let serial = claimedSerialNum {
             ActiveDisplayRegistry.shared.release(serialNum: serial)
@@ -621,6 +623,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                             self?.drainPendingFrame(forceAdmission: false)
                         }
                     }
+                    // Kept after stop: acknowledgements of frames already sent stay valid.
+                    self.transport.onFrameShown = { [weak self] in try self?.frameShown() }
                     // Snapshot first: the receiver accepts capsLockState right after welcome, and
                     // every later Mac change is broadcast through the same ordered transport.
                     if self.capsSyncNegotiated {
@@ -658,6 +662,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                         self.claimedSerialNum = nil
                     }
                     VirtualDisplayCoordinator.shared.unregister(self)
+                    await VirtualDisplayCoordinator.waitUntilOffline([ownID])
                     throw error
                 }
             }
@@ -1077,6 +1082,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private enum SubmitOutcome {
         case submitted
+        case idle // Nothing waits to be encoded.
+        case windowFull // The receiver's next frameShown drains the waiting picture.
         case busy
         case paced(TimeInterval)
         case stopped
@@ -1090,9 +1097,18 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
            status != .complete && status != .started {
             return
         }
-        let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-        switch submitFrame(image, pts: pts, forceAdmission: false, storeIfBusy: true) {
-        case .submitted, .stopped:
+        let picture = CapturedPicture(image: image, pts: CMSampleBufferGetPresentationTimeStamp(sample))
+        submitAndReschedule(picture, forceAdmission: false)
+    }
+
+    private func drainPendingFrame(forceAdmission: Bool) {
+        submitAndReschedule(nil, forceAdmission: forceAdmission)
+    }
+
+    // Sample queue only.
+    private func submitAndReschedule(_ fresh: CapturedPicture?, forceAdmission: Bool) {
+        switch submitFrame(fresh, forceAdmission: forceAdmission) {
+        case .submitted, .idle, .windowFull, .stopped:
             refineTimer?.cancel()
             refineTimer = nil
         case .paced(let delay):
@@ -1102,22 +1118,17 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
-    private func drainPendingFrame(forceAdmission: Bool) {
-        lock.lock()
-        guard !stopped, let image = pendingImage else {
-            lock.unlock()
-            return
+    // Transport queue: one frameShown from the receiver. A stray one throws,
+    // and the transport closes the session with that reason.
+    private func frameShown() throws {
+        let drain: Bool = try lock.withLock {
+            try frames.shown()
+            return !stopped && frames.waiting != nil
         }
-        let pts = pendingPts.isValid ? pendingPts : CMClockGetTime(CMClockGetHostTimeClock())
-        lock.unlock()
-        switch submitFrame(image, pts: pts, forceAdmission: forceAdmission, storeIfBusy: false) {
-        case .submitted, .stopped:
-            refineTimer?.cancel()
-            refineTimer = nil
-        case .paced(let delay):
-            scheduleRefinement(after: delay)
-        case .busy:
-            scheduleRefinement(after: FramePacer.busyFallbackDelay)
+        if drain {
+            sampleQueue.async { [weak self] in
+                self?.drainPendingFrame(forceAdmission: false)
+            }
         }
     }
 
@@ -1195,45 +1206,42 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return dst
     }
 
-    private func submitFrame(_ image: CVImageBuffer, pts: CMTime, forceAdmission: Bool, storeIfBusy: Bool) -> SubmitOutcome {
+    // `fresh` is a newly captured picture (it replaces one still waiting);
+    // nil retries the waiting one.
+    private func submitFrame(_ fresh: CapturedPicture?, forceAdmission: Bool) -> SubmitOutcome {
         let now = ProcessInfo.processInfo.systemUptime
         lock.lock()
         guard !stopped, let encoder else { lock.unlock(); return .stopped }
+        if let fresh, frames.hold(fresh) {
+            framesDropped += 1
+        }
+        guard frames.waiting != nil else { lock.unlock(); return .idle }
+        guard frames.hasRoom(inFlight: pacer.inFlightEncodes + pacer.inFlightSends) else {
+            lock.unlock()
+            return .windowFull
+        }
         switch pacer.tryAdmit(now: now, transportCanAccept: transport.canAcceptVideo, forceAdmission: forceAdmission) {
         case .busy:
-            if storeIfBusy {
-                if pendingImage != nil {
-                    framesDropped += 1
-                }
-                pendingImage = image
-                pendingPts = pts
-            }
             lock.unlock()
             return .busy
         case .paced(let delay):
-            if storeIfBusy {
-                if pendingImage != nil {
-                    framesDropped += 1
-                }
-                pendingImage = image
-                pendingPts = pts
-            }
             lock.unlock()
             return .paced(delay)
         case .admit:
             break
         }
-        if storeIfBusy && pendingImage != nil {
-            framesDropped += 1
+        guard let next = frames.take() else {
+            // Unreachable: the waiting picture was checked under this lock.
+            pacer.finishEncode(handoffToSend: false)
+            lock.unlock()
+            return .idle
         }
-        pendingImage = nil
-        pendingPts = .invalid
-        let properties = needsKeyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as CFDictionary : nil
-        needsKeyframe = false
         lock.unlock()
 
+        let properties = next.keyframe ? [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!] as CFDictionary : nil
+        let pts = next.picture.pts.isValid ? next.picture.pts : CMClockGetTime(CMClockGetHostTimeClock())
         let frameStart = now
-        let encodeImage = scaledBuffer(image)
+        let encodeImage = scaledBuffer(next.picture.image)
         let status = VTCompressionSessionEncodeFrame(
             encoder, imageBuffer: encodeImage, presentationTimeStamp: pts,
             duration: .invalid, frameProperties: properties, infoFlagsOut: nil
@@ -1274,7 +1282,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         if !fatal {
             framesDropped += 1
         }
-        hasPending = !ended && !fatal && pendingImage != nil
+        hasPending = !ended && !fatal && frames.waiting != nil
         lock.unlock()
         if fatal && !ended {
             transport.stop("Video encoder failed")
@@ -1300,7 +1308,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         } else {
             pacer.finishEncode(handoffToSend: true)
             shouldSend = true
-            hasPending = pendingImage != nil
+            hasPending = frames.waiting != nil
         }
         lock.unlock()
         if hasPending {
@@ -1330,14 +1338,22 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             handleSendError("annexB returned nil (blockBytes=\(blockLen), keyframe=\(isKeyframe(sample)))")
             return
         }
+        // Counted under the lock together with the send, so the frameShown
+        // for this message (transport queue) can never be counted before it.
+        let delivered: Bool
         do {
-            if !(try transport.sendVideo(data)) {
-                requestKeyframe()
-                finishSend(failed: false, skipped: true, encodeMs: nil)
-                return
+            delivered = try lock.withLock {
+                let queued = try transport.sendVideo(data)
+                if queued { frames.sent() }
+                return queued
             }
         } catch {
             handleSendError("sendVideo threw (\(error), bytes=\(data.count))")
+            return
+        }
+        guard delivered else {
+            requestKeyframe()
+            finishSend(failed: false, skipped: true, encodeMs: nil)
             return
         }
         finishSend(failed: false, skipped: false, encodeMs: encodeMs)
@@ -1381,7 +1397,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 }
             }
         }
-        hasPending = !ended && !failed && pendingImage != nil
+        hasPending = !ended && !failed && frames.waiting != nil
         lock.unlock()
         if let statsLine { SenderLog.info(statsLine) }
         if failed && !ended {
@@ -1430,7 +1446,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return !(first[kCMSampleAttachmentKey_NotSync] as? Bool ?? false)
     }
 
-    func requestKeyframe() { lock.lock(); needsKeyframe = true; lock.unlock() }
+    func requestKeyframe() { lock.lock(); frames.requestKeyframe(); lock.unlock() }
     func scrollPointScale() -> Double {
         lock.lock()
         let scale = cachedScrollScale
@@ -1461,8 +1477,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let stats: (UInt64, UInt64, Double)? = lock.withLock {
             guard !stopped else { return nil }
             stopped = true
-            pendingImage = nil
-            pendingPts = .invalid
+            frames.discardWaiting()
             return (framesEncoded, framesDropped, totalEncodeMs)
         }
         guard let (encodedCount, droppedCount, totalMs) = stats else { return }
@@ -1487,7 +1502,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             self.refineTimer?.cancel()
             self.refineTimer = nil
         }
+        let oldID = display?.displayID
         finishTeardown(reason: reason, encodedCount: encodedCount, droppedCount: droppedCount, totalMs: totalMs)
+        if let oldID { await VirtualDisplayCoordinator.waitUntilOffline([oldID]) }
     }
 
     @MainActor
@@ -1495,8 +1512,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         lock.lock()
         guard !stopped else { lock.unlock(); return }
         stopped = true
-        pendingImage = nil
-        pendingPts = .invalid
+        frames.discardWaiting()
         let encodedCount = framesEncoded
         let droppedCount = framesDropped
         let totalMs = totalEncodeMs

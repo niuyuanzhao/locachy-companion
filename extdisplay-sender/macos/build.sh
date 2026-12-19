@@ -249,6 +249,21 @@ case "$(uname -s)" in Darwin) ;; *) printf '%s\n' 'The macOS sender must be buil
 command -v xcrun >/dev/null || { printf '%s\n' 'xcrun is required.' >&2; exit 2; }
 command -v curl >/dev/null || { printf '%s\n' 'curl is required.' >&2; exit 2; }
 command -v shasum >/dev/null || { printf '%s\n' 'shasum is required.' >&2; exit 2; }
+# Botan's C FFI provides SPAKE2+ for pairing by code (botan_spake2p_*, Botan 3.13+).
+command -v pkg-config >/dev/null || { printf '%s\n' 'pkg-config is required to find Botan (brew install pkgconf botan).' >&2; exit 2; }
+pkg-config --atleast-version=3.13 botan-3 || {
+    printf 'Botan 3.13 or later is required for pairing by code (brew install botan); pkg-config reports: %s\n' \
+        "$(pkg-config --modversion botan-3 2>&1)" >&2
+    exit 2
+}
+# Only include and library paths are passed on; swiftc does not take Botan's C++ compiler flags.
+BOTAN_FLAGS=""
+for flag in $(pkg-config --cflags-only-I botan-3) $(pkg-config --libs-only-L botan-3) $(pkg-config --libs-only-l botan-3); do
+    case "$flag" in
+        -I*) BOTAN_FLAGS="$BOTAN_FLAGS -Xcc $flag" ;;
+        -L*|-l*) BOTAN_FLAGS="$BOTAN_FLAGS $flag" ;;
+    esac
+done
 rm -rf -- "$SOURCE" "$GENERATED"
 mkdir -p -- "$OUT" "$GENERATED"
 if [ ! -f "$ARCHIVE" ]; then
@@ -264,6 +279,8 @@ for file in Mac/VirtualDisplay.swift Mac/OriginRestore.swift Mac/VirtualCanvasSi
     cp "$SOURCE/$file" "$GENERATED/$file"
 done
 patch --batch --forward --fuzz=0 -d "$GENERATED" -p1 < "$ROOT/patches/session-display.patch"
+# swiftc takes one bridging header: the upstream private display API plus Botan's C FFI.
+printf '%s\n' '#include "Mac/CGVirtualDisplayPrivate.h"' '#include <botan/ffi.h>' > "$GENERATED/SenderBridge.h"
 
 SDK=$(xcrun --sdk macosx --show-sdk-path)
 SWIFTC=$(xcrun --find swiftc)
@@ -271,11 +288,12 @@ SWIFTC=$(xcrun --find swiftc)
 # Intel build Macs. A release builder can invoke this recipe once per arch and
 # lipo the two resulting binaries outside this repository.
 TARGET="$(uname -m)-apple-macos13.0"
+# shellcheck disable=SC2086
 "$SWIFTC" -swift-version 5 -parse-as-library -target "$TARGET" -sdk "$SDK" -O \
-    -import-objc-header "$GENERATED/Mac/CGVirtualDisplayPrivate.h" \
+    -import-objc-header "$GENERATED/SenderBridge.h" $BOTAN_FLAGS \
     -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework CoreImage -framework CoreMedia \
     -framework CoreServices -framework CoreVideo -framework IOKit -framework Metal -framework MetalPerformanceShaders -framework Network \
-    -framework ScreenCaptureKit -framework Security -framework VideoToolbox \
+    -framework ScreenCaptureKit -framework Security -framework SystemConfiguration -framework VideoToolbox \
     "$GENERATED/Mac/OriginRestore.swift" \
     "$GENERATED/Mac/VirtualCanvasSizing.swift" \
     "$GENERATED/Mac/VirtualDisplay.swift" \
@@ -284,8 +302,10 @@ TARGET="$(uname -m)-apple-macos13.0"
     "$ROOT/sources/DisplayModeDB.swift" \
     "$ROOT/sources/DisplayIdentity.swift" \
     "$ROOT/sources/PairingCode.swift" \
+    "$ROOT/sources/PairingWire.swift" \
     "$ROOT/sources/PeerStore.swift" \
     "$ROOT/sources/SecureTransport.swift" \
+    "$ROOT/sources/CodePairing.swift" \
     "$ROOT/sources/HidHelperProtocol.swift" \
     "$ROOT/sources/KeyMap.swift" \
     "$ROOT/sources/VirtualKeyboardClient.swift" \
@@ -319,11 +339,11 @@ cat >"$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>org.locachy.extdisplay.sender</string>
 <key>CFBundleName</key><string>LOCachy Extended Display</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.6.6</string>
-<key>CFBundleVersion</key><string>0.6.6</string>
+<key>CFBundleShortVersionString</key><string>0.8.0</string>
+<key>CFBundleVersion</key><string>0.8.0</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
-<key>NSLocalNetworkUsageDescription</key><string>Discover and connect to the LOCachy extended display over a dedicated Thunderbolt or USB4 link.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Discover, pair with and connect to LOCachy extended displays over Thunderbolt/USB4 or the local network.</string>
 <key>NSBonjourServices</key><array><string>_locachy-ext._tcp</string></array>
 <key>NSScreenCaptureUsageDescription</key><string>Capture the LOCachy virtual display so it can be shown on the LOCachy computer.</string>
 <key>NSAccessibilityUsageDescription</key><string>Apply keyboard and pointer input from LOCachy to the virtual display.</string>

@@ -2,14 +2,28 @@
 import CoreFoundation
 import Darwin
 import Foundation
+import SystemConfiguration
 
 struct StoredPeer: Codable, Equatable {
     let hostID: String
     var displayName: String
-    let identity: String
+    let identity: String // Record-format field, never used as a TLS identity.
     let pskBase32: String
     let createdAt: String
     var lastUsedAt: String
+
+    func matches(_ advertisement: DiscoveryAdvertisement) -> Bool {
+        guard !advertisement.tags.isEmpty else { return false }
+        do {
+            var key = try PeerStore.decodePSK(pskBase32)
+            defer { key.resetBytes(in: 0..<key.count) }
+            return advertisement.tags.contains(PSKDerivation.discoveryTag(psk: key, nonce: advertisement.nonce))
+        } catch {
+            // Normally unreachable: the store validates records before loading them.
+            fputs("locachy-macos: Invalid discovery credential for \(hostID): \(error)\n", stderr)
+            return false
+        }
+    }
 }
 
 // Persistent once-forever pairing credentials matching LOCachy's /etc/locachy/peers/
@@ -18,6 +32,7 @@ struct StoredPeer: Codable, Equatable {
 final class PeerStore {
     static let shared = PeerStore()
     static let maxPeers = 64
+    static let changeNotification = Notification.Name("org.locachy.extdisplay.sender.peers-changed")
 
     private struct Envelope: Codable {
         var version: Int
@@ -37,16 +52,12 @@ final class PeerStore {
         }
     }
 
-    static func validHostID(_ value: String) -> Bool {
-        let bytes = Array(value.utf8)
-        guard bytes.count >= 8 && bytes.count <= 64 else { return false }
-        return bytes.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39)      // 0-9
-                || (b >= 0x41 && b <= 0x5a) // A-Z
-                || (b >= 0x61 && b <= 0x7a) // a-z
-                || b == 0x5f || b == 0x2d   // '_', '-'
-        }
-    }
+    // The name receivers show for this Mac: its computer name as a wire name.
+    static var localName: String { Wire.localName(SCDynamicStoreCopyComputerName(nil, nil) as String?) }
+
+    // A held cable connection answers `remember` with this name; an empty
+    // name tells the receiver that this sender cannot store a credential.
+    var rememberName: String { fileURL == nil ? "" : Self.localName }
 
     static func validIdentity(_ value: String) -> Bool {
         let bytes = Array(value.utf8)
@@ -57,24 +68,6 @@ final class PeerStore {
                 || (b >= 0x61 && b <= 0x7a)
                 || b == 0x5f || b == 0x2d || b == 0x2e // '_', '-', '.'
         }
-    }
-
-    static func sanitizeDisplayName(_ raw: String?, fallback: String) -> String {
-        guard let raw else { return fallback }
-        var out = ""
-        var prevSpace = false
-        for scalar in raw.unicodeScalars {
-            guard scalar.value >= 0x20, scalar.value <= 0x7e else { continue }
-            if scalar == " " {
-                if !out.isEmpty && !prevSpace { out.append(" "); prevSpace = true }
-            } else {
-                out.append(Character(scalar))
-                prevSpace = false
-            }
-            if out.count >= 64 { break }
-        }
-        let trimmed = out.trimmingCharacters(in: .whitespaces)
-        return trimmed.isEmpty ? fallback : trimmed
     }
 
     // Encodes a 16-byte PSK into canonical uppercase 26-char RFC 4648 base32
@@ -146,18 +139,20 @@ final class PeerStore {
         let hostID = params["host"] ?? params["hostid"] ?? ""
         let identity = params["id"] ?? params["identity"] ?? ""
         let code = params["code"] ?? params["psk"] ?? ""
-        guard validHostID(hostID) else { throw SenderError("Invalid host identifier in pairing token") }
+        guard Wire.validHostID(hostID) else { throw SenderError("Invalid host identifier in pairing token") }
         guard validIdentity(identity) else { throw SenderError("Invalid peer identity in pairing token") }
         var key = try decodePSK(code)
         defer { key.resetBytes(in: 0..<key.count) }
-        let canonical = try canonicalBase32(from: key)
-        let name = sanitizeDisplayName(params["name"], fallback: hostID)
+        return try makePeer(hostID: hostID, identity: identity, key: key, name: params["name"])
+    }
+
+    private static func makePeer(hostID: String, identity: String, key: Data, name: String?) throws -> StoredPeer {
         let stamp = ISO8601DateFormatter().string(from: Date())
         return StoredPeer(
             hostID: hostID,
-            displayName: name,
+            displayName: Wire.printableName(name, fallback: hostID),
             identity: identity,
-            pskBase32: canonical,
+            pskBase32: try canonicalBase32(from: key),
             createdAt: stamp,
             lastUsedAt: stamp
         )
@@ -180,7 +175,7 @@ final class PeerStore {
         }
         let hostID = (obj["host_id"] as? String) ?? ""
         let identity = (obj["extdisplay_identity"] as? String) ?? ""
-        guard validHostID(hostID) else { throw SenderError("Invalid host_id in pairing bundle") }
+        guard Wire.validHostID(hostID) else { throw SenderError("Invalid host_id in pairing bundle") }
         guard validIdentity(identity) else { throw SenderError("Invalid extdisplay_identity in pairing bundle") }
         var key: Data
         if let code = obj["extdisplay_code"] as? String, !code.isEmpty {
@@ -191,45 +186,22 @@ final class PeerStore {
             throw SenderError("Pairing bundle is missing extdisplay key")
         }
         defer { key.resetBytes(in: 0..<key.count) }
-        let canonical = try canonicalBase32(from: key)
-        let rawName = (obj["host_name"] as? String) ?? (obj["name"] as? String)
-        let name = sanitizeDisplayName(rawName, fallback: hostID)
-        let stamp = ISO8601DateFormatter().string(from: Date())
-        return StoredPeer(
-            hostID: hostID,
-            displayName: name,
-            identity: identity,
-            pskBase32: canonical,
-            createdAt: stamp,
-            lastUsedAt: stamp
-        )
+        return try makePeer(hostID: hostID, identity: identity, key: key,
+                            name: (obj["host_name"] as? String) ?? (obj["name"] as? String))
     }
 
     private static func decodeHexPSK(_ hex: String) throws -> Data {
-        let chars = Array(hex.utf8)
-        guard chars.count == PairingCode.bytes * 2 else {
+        guard hex.utf8.count == PairingCode.bytes * 2 else {
             throw SenderError("Invalid hex PSK length in pairing bundle")
         }
-        var out = Data(capacity: PairingCode.bytes)
-        for i in stride(from: 0, to: chars.count, by: 2) {
-            guard let hi = hexNibble(chars[i]), let lo = hexNibble(chars[i + 1]) else {
-                out.resetBytes(in: 0..<out.count)
-                throw SenderError("Invalid hex PSK in pairing bundle")
-            }
-            out.append((hi << 4) | lo)
+        guard let key = Wire.decodeHex(hex, allowUppercase: true) else {
+            throw SenderError("Invalid hex PSK in pairing bundle")
         }
-        return out
-    }
-
-    private static func hexNibble(_ c: UInt8) -> UInt8? {
-        if c >= 0x30 && c <= 0x39 { return c - 0x30 }
-        if c >= 0x41 && c <= 0x46 { return c - 0x41 + 10 }
-        if c >= 0x61 && c <= 0x66 { return c - 0x61 + 10 }
-        return nil
+        return key
     }
 
     func lookup(hostID: String) -> StoredPeer? {
-        guard Self.validHostID(hostID) else { return nil }
+        guard Wire.validHostID(hostID) else { return nil }
         lock.lock()
         defer { lock.unlock() }
         return loadLocked().peers[hostID]
@@ -245,7 +217,7 @@ final class PeerStore {
     }
 
     func save(_ peer: StoredPeer) throws {
-        guard Self.validHostID(peer.hostID) else { throw SenderError("Invalid host identifier") }
+        guard Wire.validHostID(peer.hostID) else { throw SenderError("Invalid host identifier") }
         guard Self.validIdentity(peer.identity) else { throw SenderError("Invalid peer identity") }
         var decoded = try Self.decodePSK(peer.pskBase32)
         defer { decoded.resetBytes(in: 0..<decoded.count) }
@@ -263,7 +235,7 @@ final class PeerStore {
         let created = env.peers[peer.hostID]?.createdAt ?? (peer.createdAt.isEmpty ? nowStamp : peer.createdAt)
         let normalized = StoredPeer(
             hostID: peer.hostID,
-            displayName: Self.sanitizeDisplayName(peer.displayName, fallback: peer.hostID),
+            displayName: Wire.printableName(peer.displayName, fallback: peer.hostID),
             identity: peer.identity,
             pskBase32: canonical,
             createdAt: created,
@@ -271,31 +243,53 @@ final class PeerStore {
         )
         env.peers[peer.hostID] = normalized
         try storeLocked(env)
+        Self.notifyChanged()
+    }
+
+    // A pairing by code and a cable remember store the same record a token
+    // import does; the identity keeps the receiver's "locachy-peer-<peer_id>" format.
+    @discardableResult
+    func save(_ result: PairingResult) throws -> StoredPeer {
+        let peer = try Self.makePeer(hostID: result.hostID, identity: "locachy-peer-" + result.peerID,
+                                     key: result.psk, name: result.name)
+        try save(peer)
+        return peer
     }
 
     func touchLastUsed(hostID: String, displayName: String? = nil) {
-        guard Self.validHostID(hostID) else { return }
+        guard Wire.validHostID(hostID) else { return }
         lock.lock()
         defer { lock.unlock() }
         var env = loadLocked()
         guard var existing = env.peers[hostID] else { return }
         existing.lastUsedAt = ISO8601DateFormatter().string(from: Date())
         if let displayName {
-            existing.displayName = Self.sanitizeDisplayName(displayName, fallback: existing.displayName)
+            existing.displayName = Wire.printableName(displayName, fallback: existing.displayName)
         }
         env.peers[hostID] = existing
-        try? storeLocked(env)
+        do {
+            try storeLocked(env)
+        } catch {
+            fputs("locachy-macos: Could not update pairing metadata for \(hostID): \(error)\n", stderr)
+        }
     }
 
     @discardableResult
-    func remove(hostID: String) -> Bool {
-        guard Self.validHostID(hostID) else { return false }
+    func remove(hostID: String) throws -> Bool {
+        guard Wire.validHostID(hostID) else { throw SenderError("Invalid host identifier") }
         lock.lock()
         defer { lock.unlock() }
         var env = loadLocked()
         guard env.peers.removeValue(forKey: hostID) != nil else { return false }
-        try? storeLocked(env)
+        try storeLocked(env)
+        Self.notifyChanged()
         return true
+    }
+
+    private static func notifyChanged() {
+        // The menu-bar app may be running while the CLI saves or forgets a peer.
+        DistributedNotificationCenter.default().postNotificationName(changeNotification, object: nil,
+                                                                      userInfo: nil, deliverImmediately: true)
     }
 
     private func loadLocked() -> Envelope {
@@ -308,7 +302,7 @@ final class PeerStore {
         var valid: [String: StoredPeer] = [:]
         for (key, peer) in env.peers {
             guard key == peer.hostID,
-                  Self.validHostID(peer.hostID),
+                  Wire.validHostID(peer.hostID),
                   Self.validIdentity(peer.identity) else { continue }
             if var decoded = try? Self.decodePSK(peer.pskBase32) {
                 decoded.resetBytes(in: 0..<decoded.count)

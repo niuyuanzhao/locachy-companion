@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Loopback interoperability client for the cable profile. It uses production
-// tlsOptions() and PairingCode.read(); the code arrives on stdin as a pipe.
+// tlsOptions(), profileOK(), and PSK derivation; the code arrives on stdin.
 // Loopback is used only here: production never dials 127.0.0.1.
 import Foundation
 import Network
@@ -9,81 +9,95 @@ import Network
 enum TLSLoopback {
     static func main() {
         let arguments = CommandLine.arguments
-        let expectations = ["ready", "reject-tls", "refuse"]
-        guard arguments.count == 5, arguments[1] == "--port", let port = UInt16(arguments[2]),
-              arguments[3] == "--expect", expectations.contains(arguments[4]) else {
-            fputs("usage: tls-loopback --port P --expect ready|reject-tls|refuse < code-pipe\n", stderr)
+        guard arguments.count == 4, let port = NWEndpoint.Port(arguments[1]),
+              ["paired", "session", "bad-mac"].contains(arguments[2]),
+              ["ready", "reject-tls", "reject-profile", "refuse"].contains(arguments[3]) else {
+            fputs("usage: tls-loopback PORT paired|session|bad-mac ready|reject-tls|reject-profile|refuse < code-pipe\n", stderr)
             exit(2)
         }
-        var key: Data
         do {
-            key = try PairingCode.read()
+            try run(port: port, mode: arguments[2], expected: arguments[3])
         } catch {
             print("FAIL: \(error)")
             exit(1)
+        }
+    }
+
+    private static func run(port: NWEndpoint.Port, mode: String, expected: String) throws {
+        var key = try PairingCode.read()
+        defer { key.resetBytes(in: 0..<key.count) }
+        let identity: String
+        if mode == "session" {
+            identity = Wire.identity
+        } else {
+            let derived = try PSKDerivation.pairedIdentity(psk: key)
+            let another = try PSKDerivation.pairedIdentity(psk: key)
+            guard derived.prefix(33) != another.prefix(33) else { throw SenderError("Paired identity nonce was reused") }
+            // Preserve the generated nonce and change only one digit in the HMAC.
+            identity = mode == "bad-mac" ? String(derived.dropLast()) + (derived.last == "0" ? "1" : "0") : derived
         }
         let queue = DispatchQueue(label: "locachy.tls-loopback")
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.connectionTimeout = 5
-        let parameters = NWParameters(tls: SecureTransport.tlsOptions(key: key, queue: queue), tcp: tcp)
+        let tls = SecureTransport.tlsOptions(key: key, identity: identity, queue: queue)
         key.resetBytes(in: 0..<key.count)
-        let connection = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: port)!, using: parameters)
+        let connection = NWConnection(host: "127.0.0.1", port: port, using: NWParameters(tls: tls, tcp: tcp))
+        let frame = try Wire.frame(Wire.json(["type": "ping"]))
         let finished = DispatchSemaphore(value: 0)
-        var outcome = "no state within 8 seconds"
+        var outcome: (kind: String, detail: String)?
         var profileAccepted = false
-        var tlsFailed = false
+        func complete(_ kind: String, _ detail: String) {
+            guard outcome == nil else { return }
+            outcome = (kind, detail)
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            finished.signal()
+        }
 
         connection.stateUpdateHandler = { state in
             switch state {
             case .ready:
-                profileAccepted = SecureTransport.profileOK(connection)
-                outcome = profileAccepted ? "ready" : "ready with a refused TLS profile"
-                let frame = try! Wire.frame(Wire.json(["type": "ping"]))
-                connection.send(content: frame, completion: .contentProcessed { _ in
-                    Thread.sleep(forTimeInterval: 0.5)
-                    finished.signal()
+                guard SecureTransport.profileOK(connection) else {
+                    complete("reject-profile", "profile check after handshake, before sending")
+                    return
+                }
+                profileAccepted = true
+                connection.send(content: frame, completion: .contentProcessed { error in
+                    if let error {
+                        complete("send-failed", "\(error)")
+                    } else {
+                        // The independent listener acknowledges only after reading
+                        // the frame, so success does not depend on a cancellation delay.
+                        connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { data, _, _, error in
+                            if data == Data([0x06]) {
+                                complete("ready", "TLS v2 and acknowledged application frame (\(mode))")
+                            } else {
+                                complete("send-failed", "Listener did not acknowledge the frame (\(String(describing: error)))")
+                            }
+                        }
+                    }
                 })
             case .failed(let error), .waiting(let error):
-                // Only a TLS-layer error proves the handshake itself was
-                // refused; refused or reset TCP says nothing about the profile.
-                if case .tls = error { tlsFailed = true }
-                outcome = "\(error)"
-                finished.signal()
+                // Refused or reset TCP alone says nothing about the TLS profile.
+                let kind: String
+                if profileAccepted { kind = "send-failed" }
+                else if case .tls = error { kind = "reject-tls" }
+                else { kind = "transport" }
+                complete(kind, "\(error)")
             default:
                 break
             }
         }
         connection.start(queue: queue)
-        _ = finished.wait(timeout: .now() + 8)
-        connection.cancel()
-
-        switch arguments[4] {
-        case "ready":
-            if profileAccepted {
-                print("PASS: TLS 1.2 PSK_AES128_GCM handshake, identity \(Wire.identity), ALPN \(Wire.alpn)")
-                exit(0)
-            }
-            print("FAIL: \(outcome)")
-            exit(1)
-        case "reject-tls":
-            if !profileAccepted && tlsFailed {
-                print("PASS: handshake refused at the TLS layer (\(outcome))")
-                exit(0)
-            }
-            print("FAIL: expected a TLS-layer refusal, got: \(outcome)")
-            exit(1)
-        default:
-            // Hard failure either way: the peer refuses at the TLS layer, or
-            // the handshake completes and production's profile check refuses
-            // it before any application data (Network.framework offers all of
-            // its PSK suites regardless of the requested one).
-            if !profileAccepted && (tlsFailed || outcome.hasPrefix("ready")) {
-                print("PASS: session refused (\(tlsFailed ? "TLS layer: " + outcome : "profile check after handshake"))")
-                exit(0)
-            }
-            print("FAIL: expected a refusal, got: \(outcome)")
-            exit(1)
+        guard finished.wait(timeout: .now() + 8) == .success, let outcome else {
+            connection.cancel()
+            throw SenderError("Timed out waiting for the TLS loopback result")
+        }
+        if outcome.kind == expected || (expected == "refuse" && ["reject-profile", "reject-tls"].contains(outcome.kind)) {
+            print("PASS: \(outcome.kind) — \(outcome.detail)")
+        } else {
+            throw SenderError("Expected \(expected), got \(outcome.kind): \(outcome.detail)")
         }
     }
 }

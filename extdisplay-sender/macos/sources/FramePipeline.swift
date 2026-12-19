@@ -13,6 +13,8 @@ enum FrameAdmission: Equatable {
 // Bounds VideoToolbox encode concurrency (2 frames in flight) and post-encode
 // packetization/send handoff while preserving frame pacing without stalling on
 // fixed 16 ms retries when a frame arrives just inside the minimum interval.
+// A send completes when Network.framework has processed it; a receiver that
+// acknowledges frames further bounds the pipeline through FrameWindow.
 struct FramePacer {
     static let maxInFlightEncodes = 2
     static let maxInFlightSends = 2

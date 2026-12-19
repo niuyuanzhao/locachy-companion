@@ -3,6 +3,7 @@
 import Darwin
 import dnssd
 import Foundation
+import Network
 import Security
 
 @main
@@ -101,32 +102,63 @@ enum ConnectionTests {
         check((try? LinkInterfaces.bridgeMembers(Data(repeating: 65, count: 65537), interface: "ipnet", known: [])) == nil,
               "rejects oversized bridge output")
         let sampleCode = "AAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AA"
-        let good = txt(["pv=3", "extended=1", "pair=psk128", "code=\(sampleCode)"])
-        let parsedGood = DiscoveryProfile.parseTXT(good)
-        check(DiscoveryProfile.validTXT(good) && parsedGood?.code == sampleCode && parsedGood?.hostID == nil && parsedGood?.paired == false,
-              "accepts the receiver's legacy discovery profile with code")
-        let withHostAndCode = txt(["pv=3", "extended=1", "pair=psk128", "hostid=a1b2c3d4e5f60708", "code=\(sampleCode)"])
-        let parsedHostCode = DiscoveryProfile.parseTXT(withHostAndCode)
-        check(parsedHostCode?.code == sampleCode && parsedHostCode?.hostID == "a1b2c3d4e5f60708" && parsedHostCode?.pairedOnly == false,
-              "accepts discovery TXT with hostid and pairing code")
-        let pairedOnly = txt(["pv=3", "extended=1", "pair=psk128", "hostid=x1yoga-deadbeef01", "paired=1"])
-        let parsedPaired = DiscoveryProfile.parseTXT(pairedOnly)
-        check(parsedPaired?.code == nil && parsedPaired?.hostID == "x1yoga-deadbeef01" && parsedPaired?.paired == true && parsedPaired?.pairedOnly == true,
-              "accepts paired-only discovery TXT with hostid and paired=1 without cleartext code")
-        let pairedAndCode = txt(["pv=3", "extended=1", "pair=psk128", "hostid=x1yoga-deadbeef01", "paired=1", "code=\(sampleCode)"])
-        let parsedBoth = DiscoveryProfile.parseTXT(pairedAndCode)
-        check(parsedBoth?.code == sampleCode && parsedBoth?.hostID == "x1yoga-deadbeef01" && parsedBoth?.paired == true && parsedBoth?.pairedOnly == false,
-              "accepts discovery TXT advertising both paired=1 and one-time code")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "extended=1", "pair=psk128"])), "rejects discovery TXT without a code or paired hostid")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "extended=1", "pair=psk128", "paired=1"])), "rejects paired=1 TXT without hostid or code")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "extended=1", "pair=psk128", "hostid=short", "paired=1"])), "rejects hostid shorter than 8 characters")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "extended=1", "pair=psk128", "hostid=bad host!id", "paired=1"])), "rejects hostid with disallowed characters")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "extended=1", "pair=psk128", "hostid=a1b2c3d4e5f60708", "paired=2"])), "rejects invalid paired flag values")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "extended=1", "pair=psk128", "code=\(sampleCode)", "extra=1"])), "rejects unknown discovery TXT keys")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "pv=2", "extended=1", "pair=psk128", "code=\(sampleCode)"])), "rejects duplicated discovery fields")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "extended=0", "pair=psk128", "code=\(sampleCode)"])), "rejects mirror advertisements")
-        check(!DiscoveryProfile.validTXT(txt(["pv=3", "extended=1", "pair=pin", "code=\(sampleCode)"])), "rejects a different authentication profile")
-        check(!DiscoveryProfile.validTXT(Data([9, 65])), "rejects truncated discovery TXT")
+        let nonce = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff"
+        let required = ["pv=4", "n=\(nonce)"]
+        let tagHex = "9f79e655e8511fb1" // HMAC over the above nonce with an all-ones PSK.
+        let tag = Wire.decodeHex(tagHex)
+        let codeField = "code=\(sampleCode)"
+        check(DiscoveryProfile.parseTXT(txt(required))?.nonce == Data((240..<256).map(UInt8.init)),
+              "accepts pv=4 with a 16-byte lowercase nonce and no optional fields")
+        let both = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)", codeField]))
+        check(both?.code == sampleCode && both?.tags.first == tag,
+              "accepts a pv=4 record with tags and a grouped cable code")
+        let packed = (0..<32).map { String(format: "%016x", $0) }
+        let full = ["t0=" + packed[0..<15].joined(), "t1=" + packed[15..<30].joined(), "t2=" + packed[30..<32].joined()]
+        let fullTXT = txt(required + full + [codeField])
+        check(fullTXT.count > 512 && DiscoveryProfile.parseTXT(fullTXT)?.tags.count == 32,
+              "accepts all 32 tags across three TXT fields, beyond the old 512-byte limit")
+        check(DiscoveryProfile.parseTXT(Data(repeating: 0, count: DiscoveryProfile.maxTXTBytes + 1)) == nil,
+              "rejects TXT above the record size limit")
+        for field in ["hostid=0123456789abcdef", "paired=1", "extended=1", "t3=\(tagHex)", "extra=1"] {
+            check(DiscoveryProfile.parseTXT(txt(required + [field])) == nil
+                  && DiscoveryProfile.parseTXT(txt(required + [field]), link: .lan) == nil,
+                  "rejects unsupported TXT field \(field)")
+        }
+        let window = required + ["pair=1", "name=Desk A"]
+        check(DiscoveryProfile.parseTXT(txt(window), link: .lan)?.pairName == "Desk A",
+              "reads an open LAN pairing window and its unverified receiver name")
+        let cableWindow = DiscoveryProfile.parseTXT(txt(window + [codeField]))
+        check(cableWindow != nil && cableWindow?.pairName == nil && cableWindow?.code == sampleCode,
+              "never offers pairing over the cable while keeping its session code")
+        for (fields, reason) in [
+            (required + ["pair=1"], "pair without name"),
+            (required + ["name=Desk"], "name without pair"),
+            (required + ["pair=2", "name=Desk"], "a pair value other than 1"),
+            (required + ["pair=1", "name="], "an empty receiver name"),
+            (required + ["pair=1", "name=" + String(repeating: "n", count: 65)], "a 65-byte receiver name"),
+            (window + ["PAIR=1"], "a duplicate pair key"),
+        ] {
+            check(DiscoveryProfile.parseTXT(txt(fields), link: .lan) == nil, "rejects a LAN pairing window with \(reason)")
+        }
+        for (fields, reason) in [
+            (["pv=3", "n=\(nonce)", codeField], "legacy pv=3"),
+            (["pv=4", codeField], "missing nonce"),
+            (["n=\(nonce)"], "missing pv"),
+            (["pv=4", "n=\(nonce.uppercased())"], "uppercase nonce"),
+            (["pv=4", "n=1234"], "short nonce"),
+            (required + ["N=\(nonce)"], "case-insensitive duplicate key"),
+            (required + ["t0=\(tagHex.uppercased())"], "uppercase tag"),
+            (required + ["t0=1234"], "partial tag"),
+            (required + ["t0="], "empty tag field"),
+            (required + ["t0=" + String(repeating: tagHex, count: 16)], "16 tags in one field"),
+            (required + ["t1=\(tagHex)"], "missing preceding tag field"),
+            (required + ["t0=\(tagHex)", "t1=\(tagHex)"], "unfilled preceding tag field"),
+            (required + [full[0], full[1], full[2] + tagHex], "33 tags"),
+            (required + ["code=INVALID"], "invalid base32 code"),
+        ] {
+            check(DiscoveryProfile.parseTXT(txt(fields)) == nil, "rejects \(reason)")
+        }
+        check(DiscoveryProfile.parseTXT(Data([9, 65])) == nil, "rejects truncated discovery TXT")
         check(!DiscoveryProfile.validName("bad\nreceiver"), "rejects control characters in a receiver label")
         var addr = sockaddr_in6()
         addr.sin6_family = sa_family_t(AF_INET6)
@@ -136,15 +168,89 @@ enum ConnectionTests {
         check(DiscoveryProfile.address(addr, on: 7) == nil, "rejects an address from another interface")
         _ = "2001:db8::1".withCString { inet_pton(AF_INET6, $0, &addr.sin6_addr) }
         check(DiscoveryProfile.address(addr, on: 4) == nil, "rejects global IPv6 advertisements")
-        let link = CableLink(name: "wiredA", index: 4, bridged: false)
-        let a = ReceiverChoice(id: "4/a", name: "LOCachy-a", link: link, address: "fe80::1", port: 27183, code: sampleCode, hostID: "host-aaaaaaaa")
-        let b = ReceiverChoice(id: "4/b", name: "LOCachy-b", link: link, address: "fe80::2", port: 27183, code: nil, hostID: "host-bbbbbbbb", paired: true)
-        check(a.peerKey == "host-aaaaaaaa" && !a.pairedOnly && b.peerKey == "host-bbbbbbbb" && b.pairedOnly,
-              "derives peerKey from hostID and distinguishes pairedOnly receivers")
-        check(DiscoveryProfile.preferred([a], previous: nil) == a.id, "selects the only receiver automatically")
-        check(DiscoveryProfile.preferred([a, b], previous: nil) == nil, "requires a choice when more than one receiver is found")
-        check(DiscoveryProfile.preferred([b, a], previous: a.id) == a.id, "keeps the chosen identity when discovery order changes")
-        check(DiscoveryProfile.preferred([], previous: a.id) == nil, "forgets a removed receiver")
+        let link = CableLink(name: "wiredA", index: 4, bridged: false).receiverLink
+        let lanLink = ReceiverLink(name: "wifi", index: 8, kind: .lan)
+        let hostID = "host-aaaaaaaa"
+        let peer = StoredPeer(hostID: hostID, displayName: "Receiver", identity: "locachy-peer-legacy",
+                              pskBase32: "77777777777777777777777774", createdAt: "", lastUsedAt: "")
+        let wrongPeer = StoredPeer(hostID: hostID, displayName: "Receiver", identity: peer.identity,
+                                   pskBase32: "AAAAAAAAAAAAAAAAAAAAAAAAAA", createdAt: "", lastUsedAt: "")
+        if let both, let pairedOnly = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)"])) {
+            check(PSKDerivation.discoveryTag(psk: Data(repeating: 0xff, count: 16), nonce: both.nonce) == tag,
+                  "derives the expected HMAC-SHA256 discovery tag")
+            let resolved = ResolvedReceiver(name: hostID, link: link, address: "fe80::1", advertisement: both)
+            let paired = resolved.choice(matching: [peer])
+            let code = resolved.choice(matching: [wrongPeer])
+            check(paired?.credential == .paired(peer) && code?.credential == .session(sampleCode),
+                  "prefers a tag-matched credential; neither instance name nor address selects a stored key")
+            check(paired?.peerKey == "paired:\(hostID)" && code?.peerKey == "instance:\(hostID)",
+                  "keeps stored host IDs and mDNS instance names in separate key spaces")
+            check(resolved.choice(matching: []) == code,
+                  "re-matches the same advertisement to the cable code after forgetting the peer")
+            let noCode = ResolvedReceiver(name: "LOCachy-a", link: link, address: "fe80::1", advertisement: pairedOnly)
+            check(noCode.choice(matching: []) == nil && noCode.choice(matching: [peer])?.peerKey == paired?.peerKey,
+                  "retains an unmatched advertisement and makes it eligible after import; matches by peer across instance names")
+            let rotated = DiscoveryAdvertisement(nonce: Data(count: 16), tags: pairedOnly.tags, code: nil)
+            check(!peer.matches(rotated), "rejects a discovery tag made for a different nonce")
+        } else {
+            check(false, "parse fixtures for credential matching")
+        }
+
+        if let lanAdvertisement = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)", "code=INVALID"]), link: .lan),
+           let both {
+            let lan = ResolvedReceiver(name: "network-instance", link: lanLink, address: "fe80::2", advertisement: lanAdvertisement)
+            let cable = ResolvedReceiver(name: "cable-instance", link: link, address: "fe80::1", advertisement: both)
+            check(lanAdvertisement.code == nil && lan.choice(matching: [wrongPeer]) == nil,
+                  "LAN ignores the code value and rejects a non-matching credential")
+            if let codeOnly = DiscoveryProfile.parseTXT(txt(required + [codeField]), link: .lan) {
+                let unmatched = ResolvedReceiver(name: "code-only", link: lanLink, address: "fe80::3", advertisement: codeOnly)
+                check(codeOnly.code == nil && unmatched.choice(matching: [peer]) == nil,
+                      "a valid cable code cannot admit a LAN receiver without a matching tag")
+            } else { check(false, "parse a LAN advertisement with a valid but ignored code") }
+            if let lanOffer = lan.choice(matching: [peer]), let cableOffer = cable.choice(matching: [peer]) {
+                check(ReceiverRouting.preferred([lanOffer, cableOffer]) == [cableOffer]
+                      && ReceiverRouting.preferred([cableOffer, lanOffer]) == [cableOffer],
+                      "chooses a single cable offer for the matched receiver independent of discovery order")
+                check(ReceiverRouting.canDial(cableOffer, beside: lanOffer)
+                      && !ReceiverRouting.canDial(cableOffer, beside: cableOffer),
+                      "allows only cable handoff beside the existing LAN slot")
+                check(!ReceiverRouting.canDial(lanOffer, beside: cableOffer)
+                      && ReceiverRouting.preferred([lanOffer, cableOffer]) == [cableOffer],
+                      "does not redial LAN while the paired cable is connected or advertised")
+                check(ReceiverRouting.preferred([lanOffer]) == [lanOffer]
+                      && ReceiverRouting.canDial(lanOffer, beside: nil),
+                      "can dial the matched LAN offer after cable connection and advertisement are gone")
+            } else { check(false, "resolve matched cable and LAN fixture offers") }
+        } else { check(false, "parse LAN TXT containing an ignored code") }
+        if let windowAdvertisement = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)", "pair=1", "name=Desk A"]), link: .lan) {
+            let open = ResolvedReceiver(name: "pair-instance", link: lanLink, address: "fe80::4", advertisement: windowAdvertisement)
+            let offer = open.pairingOffer(matching: [wrongPeer])
+            check(offer?.receiverName == "Desk A" && offer?.nonce == windowAdvertisement.nonce
+                  && offer?.key == "pair:8/pair-instance" && open.choice(matching: [wrongPeer]) == nil,
+                  "offers pairing for an open LAN window without a matching credential, keyed apart from stored peers")
+            check(open.pairingOffer(matching: [peer]) == nil && open.choice(matching: [peer])?.peerKey == "paired:\(hostID)",
+                  "a stored credential that matches the window's tags connects instead of pairing again")
+            let overCable = ResolvedReceiver(name: "pair-instance", link: link, address: "fe80::4",
+                                             advertisement: DiscoveryAdvertisement(nonce: windowAdvertisement.nonce, tags: [],
+                                                                                   code: nil, pairName: "Desk A"))
+            check(overCable.pairingOffer(matching: []) == nil, "never offers pairing on a cable link")
+        } else { check(false, "parse a LAN pairing window with tags") }
+
+        let lanParameters = SecureTransport.lanParameters(key: Data(count: 16), identity: "fixture", queue: .main)
+        let pairingParameters = SecureTransport.pairingParameters()
+        for (parameters, name) in [(lanParameters, "LAN"), (pairingParameters, "Pairing")] {
+            let prohibited = parameters.prohibitedInterfaceTypes ?? []
+            check(prohibited.contains(.cellular) && prohibited.contains(.loopback) && prohibited.contains(.other)
+                  && !prohibited.contains(.wifi) && !prohibited.contains(.wiredEthernet)
+                  && parameters.prohibitExpensivePaths && !parameters.includePeerToPeer
+                  && parameters.multipathServiceType == .disabled,
+                  "\(name) parameters prohibit cellular, loopback, VPN/other and expensive paths without excluding Wi-Fi or Ethernet")
+        }
+        let usesTLS = { (parameters: NWParameters) in
+            parameters.defaultProtocolStack.applicationProtocols.contains { $0 is NWProtocolTLS.Options }
+        }
+        check(usesTLS(lanParameters) && !usesTLS(pairingParameters),
+              "pairing frames travel over plain TCP while sessions use TLS")
 
         // Discovery error classification & reconnect backoff tests
         check(DiscoveryErrorClassifier.isPolicyDenied(DNSServiceErrorType(kDNSServiceErr_PolicyDenied))
@@ -180,28 +286,6 @@ enum ConnectionTests {
         check(backoff.canAttempt("peer-a", now: 150.0) && backoff.failureCount(for: "peer-a") == 0,
               "ReconnectBackoff resets immediately on replug or successful connect")
 
-        var manual = ManualDisconnectTracker(absenceClearDelay: 8.0)
-        manual.markDisconnected("peer-a")
-        check(manual.contains("peer-a"), "ManualDisconnectTracker remembers manually disconnected peer")
-        // Brief cancel/re-advertise bounce after Mac disconnect must not clear the latch.
-        let rem1 = manual.reconcile(presentKeys: [], now: 100.0)
-        check(manual.contains("peer-a") && rem1 == 8.0,
-              "ManualDisconnectTracker keeps disconnected peer latched while waiting for absence delay")
-        let rem2 = manual.reconcile(presentKeys: ["peer-a"], now: 102.0)
-        check(manual.contains("peer-a") && rem2 == nil,
-              "ManualDisconnectTracker preserves manual disconnect when receiver re-advertises on waiting screen")
-        // Continuous absence once receiver actually quits extdisplay clears the latch.
-        let rem3 = manual.reconcile(presentKeys: [], now: 110.0)
-        let rem4 = manual.reconcile(presentKeys: [], now: 117.9)
-        check(manual.contains("peer-a") && rem3 == 8.0 && (rem4 ?? 0) > 0,
-              "ManualDisconnectTracker does not clear before the full absence grace period elapses")
-        let rem5 = manual.reconcile(presentKeys: [], now: 118.0)
-        check(!manual.contains("peer-a") && rem5 == nil && manual.isEmpty,
-              "ManualDisconnectTracker clears latch once receiver stays absent past the grace period")
-        manual.markDisconnected("peer-b")
-        manual.clear("peer-b")
-        check(!manual.contains("peer-b"), "ManualDisconnectTracker clears immediately on explicit Connect")
-
         check(ReceiverDisplayName.preferred(
             activeLabel: "LOCachy-alpha-node",
             rememberedLabel: "LOCachy-old",
@@ -217,7 +301,7 @@ enum ConnectionTests {
             advertisedName: "LOCachy-0000000000000002",
             fallbackKey: "key2"
         ) == "LOCachy-beta-node",
-              "ReceiverDisplayName keeps remembered displayLabel after manual disconnect")
+              "ReceiverDisplayName keeps the remembered display label while redialing")
         check(ReceiverDisplayName.preferred(
             activeLabel: nil,
             rememberedLabel: nil,
@@ -260,7 +344,7 @@ enum ConnectionTests {
             let dirStatOK = tmpDir.path.withCString { Darwin.lstat($0, &dirSt) == 0 }
             check(statOK && (st.st_mode & 0o777) == 0o600 && dirStatOK && (dirSt.st_mode & 0o777) == 0o700,
                   "PeerStore enforces 0700 directory and 0600 file permissions")
-            let removed = reloaded.remove(hostID: "x1yoga-01234567")
+            let removed = try reloaded.remove(hostID: "x1yoga-01234567")
             check(removed && reloaded.lookup(hostID: "x1yoga-01234567") == nil,
                   "PeerStore removes stored peers cleanly")
         } catch {
@@ -289,6 +373,26 @@ enum ConnectionTests {
         } catch {
             check(false, "PeerStore.parsePairingToken bundle: \(error)")
         }
+
+        let grant: [String: Any] = ["result": "paired", "host": "0123456789abcdef0123456789abcdef",
+                                    "peer": "00112233445566778899aabbccddeeff",
+                                    "psk": "ffffffffffffffffffffffffffffffff", "name": "Desk  A"]
+        do {
+            let result = try PairingResult(grant, marker: ("result", "paired"))
+            let saved = try store.save(result)
+            let found = PeerStore(fileURL: storeFile).lookup(hostID: "0123456789abcdef0123456789abcdef")
+            check(saved == found && found?.identity == "locachy-peer-00112233445566778899aabbccddeeff"
+                  && found?.pskBase32 == "77777777777777777777777774" && found?.displayName == "Desk A",
+                  "stores a code pairing or remember result like an imported token")
+            var restricted = grant
+            restricted["extra"] = "1"
+            check((try? PairingResult(restricted, marker: ("result", "paired"))) == nil
+                  && (try? PairingResult(grant, marker: ("type", "remembered"))) == nil,
+                  "refuses a granted credential with extra fields or the wrong marker")
+        } catch {
+            check(false, "PeerStore pairing result: \(error)")
+        }
+        check(!PeerStore(fileURL: storeFile).rememberName.isEmpty, "answers remember with a name when it can store credentials")
 
         try? FileManager.default.removeItem(at: tmpDir)
         exit(failures == 0 ? 0 : 1)

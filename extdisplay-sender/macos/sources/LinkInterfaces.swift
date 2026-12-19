@@ -3,11 +3,20 @@ import Darwin
 import Foundation
 import IOKit
 import Network
+import SystemConfiguration
+
+struct ReceiverLink: Equatable {
+    let name: String
+    let index: UInt32
+    let kind: LinkKind
+}
 
 struct CableLink: Equatable, Hashable {
     let name: String
     let index: UInt32
     let bridged: Bool
+
+    var receiverLink: ReceiverLink { ReceiverLink(name: name, index: index, kind: .cable) }
 }
 
 struct PeerPortCounts: Equatable {
@@ -18,6 +27,7 @@ struct PeerPortCounts: Equatable {
 
 struct LinkSnapshot {
     var links: [CableLink]
+    var lanLinks: [ReceiverLink] = []
     var message: String
     var activePorts: Set<String>
     var activeConnections: Set<UInt64>
@@ -166,7 +176,7 @@ enum LinkInterfaces {
         }
         defer { freeifaddrs(first) }
         var interfaces: [String: Interface] = [:]
-        var localIPv6 = Set<String>()
+        var localIPv6 = Set<String>(), lanCandidates = Set<String>()
         var cursor: UnsafeMutablePointer<ifaddrs>? = first
         while let current = cursor {
             let item = current.pointee
@@ -181,6 +191,9 @@ enum LinkInterfaces {
                     interfaces[name] = Interface(name: name, index: UInt32(link.sdl_index),
                         bridge: kernelType == 0xd1 || link.sdl_type == 0xd1,
                         ready: flags & UInt32(IFF_UP) != 0 && flags & UInt32(IFF_RUNNING) != 0)
+                    if flags & UInt32(IFF_MULTICAST) != 0 && flags & UInt32(IFF_LOOPBACK | IFF_POINTOPOINT) == 0 {
+                        lanCandidates.insert(name)
+                    }
                 } else if Int32(address.pointee.sa_family) == AF_INET6 {
                     let a = UnsafeRawPointer(address).assumingMemoryBound(to: sockaddr_in6.self).pointee.sin6_addr
                     if withUnsafeBytes(of: a, { $0[0] == 0xfe && $0[1] & 0xc0 == 0x80 }) { localIPv6.insert(name) }
@@ -210,6 +223,17 @@ enum LinkInterfaces {
             }
         }
         var snapshot = classify(list, thunderbolt: Set(tbPorts.keys), members: bridges)
+        let ordinary = Set((SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []).compactMap { interface -> String? in
+            guard let type = SCNetworkInterfaceGetInterfaceType(interface),
+                  type == kSCNetworkInterfaceTypeIEEE80211 || type == kSCNetworkInterfaceTypeEthernet,
+                  SCNetworkInterfaceGetInterface(interface) == nil else { return nil }
+            return SCNetworkInterfaceGetBSDName(interface) as String?
+        })
+        let bridgeMembers = Set(bridges.values.joined())
+        snapshot.lanLinks = list.filter {
+            $0.ready && !$0.bridge && $0.index != 0 && tbPorts[$0.name] == nil
+                && lanCandidates.contains($0.name) && ordinary.contains($0.name) && !bridgeMembers.contains($0.name)
+        }.map { ReceiverLink(name: $0.name, index: $0.index, kind: .lan) }.sorted { $0.name < $1.name }
         var activeConnections = Set<UInt64>()
         var multiPeerPorts: [String: PeerPortCounts] = [:]
         for (name, status) in tbPorts {
@@ -226,10 +250,17 @@ enum LinkInterfaces {
         return snapshot
     }
 
-    static func require(_ name: String, index: UInt32? = nil) throws {
+    static func require(_ endpoint: ReceiverEndpoint) throws {
         let snapshot = inspect()
-        guard snapshot.links.contains(where: { $0.name == name && (index == nil || $0.index == index) }) else {
-            throw SenderError("The selected Thunderbolt path is no longer ready. " + snapshot.message)
+        switch endpoint.kind {
+        case .cable:
+            guard snapshot.links.contains(where: { $0.name == endpoint.interface && $0.index == endpoint.interfaceIndex }) else {
+                throw SenderError("The selected Thunderbolt path is no longer ready. " + snapshot.message)
+            }
+        case .lan:
+            guard snapshot.lanLinks.contains(ReceiverLink(name: endpoint.interface, index: endpoint.interfaceIndex, kind: .lan)) else {
+                throw SenderError("The selected LAN interface no longer has a verified Wi-Fi or Ethernet IPv6 link-local path")
+            }
         }
     }
 

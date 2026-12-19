@@ -4,63 +4,138 @@ import dnssd
 import Foundation
 
 struct ReceiverChoice: Equatable {
-    let id: String
-    let name: String
-    let link: CableLink
-    let address: String
-    let port: UInt16
-    let code: String?
-    let hostID: String?
-    let paired: Bool
+    enum Credential: Equatable {
+        case paired(StoredPeer)
+        case session(String)
 
-    init(id: String, name: String, link: CableLink, address: String, port: UInt16,
-         code: String?, hostID: String? = nil, paired: Bool = false) {
-        self.id = id
-        self.name = name
-        self.link = link
-        self.address = address
-        self.port = port
-        self.code = code
-        self.hostID = hostID
-        self.paired = paired
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            switch (lhs, rhs) {
+            case (.paired(let lhs), .paired(let rhs)):
+                return lhs.hostID == rhs.hostID && lhs.pskBase32 == rhs.pskBase32
+            case (.session(let lhs), .session(let rhs)):
+                return lhs == rhs
+            default:
+                return false
+            }
+        }
+
+        var peer: StoredPeer? {
+            if case .paired(let peer) = self { return peer }
+            return nil
+        }
+
+        var code: String? {
+            if case .session(let code) = self { return code }
+            return nil
+        }
     }
 
-    var pairedOnly: Bool { paired && code == nil }
-    var peerKey: String { hostID ?? name }
+    let name: String
+    let link: ReceiverLink
+    let address: String
+    let port: UInt16
+    let credential: Credential
+
+    var id: String { "\(link.index)/\(name)" }
+    var peerKey: String { credential.peer.map { Self.pairedKey($0.hostID) } ?? "instance:\(name)" }
+    static func pairedKey(_ hostID: String) -> String { "paired:\(hostID)" }
+}
+
+// Stable discovery order breaks ties within a link kind. A LAN offer never
+// hides a cable offer for the same receiver or displaces one within the dial cap.
+enum ReceiverRouting {
+    static func preferred(_ offers: [ReceiverChoice]) -> [ReceiverChoice] {
+        var best: [String: ReceiverChoice] = [:]
+        var order: [String] = []
+        for offer in offers {
+            let key = offer.peerKey
+            if let previous = best[key] {
+                guard previous.link.kind == .lan && offer.link.kind == .cable else { continue }
+            } else {
+                order.append(key)
+            }
+            best[key] = offer
+        }
+        let selected = order.compactMap { best[$0] }
+        return selected.filter { $0.link.kind == .cable } + selected.filter { $0.link.kind == .lan }
+    }
+
+    // Only a cable upgrade may overlap a connection. The receiver retires the
+    // old LAN slot once the cable authenticates.
+    static func canDial(_ offer: ReceiverChoice, beside current: ReceiverChoice?) -> Bool {
+        guard let current else { return true }
+        return current.peerKey == offer.peerKey && current.link.kind == .lan && offer.link.kind == .cable
+            && current.credential == offer.credential && offer.credential.peer != nil
+    }
 }
 
 struct DiscoveryAdvertisement: Equatable {
+    let nonce: Data
+    let tags: Set<Data>
     let code: String?
-    let hostID: String?
-    let paired: Bool
+    // The receiver name of an open pairing window (LAN `pair=1`); unverified.
+    var pairName: String? = nil
+}
 
-    var pairedOnly: Bool { paired && code == nil }
+// An open pairing window on a LAN receiver that holds no credential of ours.
+// The name comes from unauthenticated TXT data until the pairing succeeds.
+struct PairingOffer: Equatable {
+    let instance: String
+    let link: ReceiverLink
+    let address: String
+    let nonce: Data
+    let receiverName: String
+
+    // Derived from the mDNS instance, never from a stored peer.
+    var key: String { "pair:\(link.index)/\(instance)" }
+}
+
+// Keep even currently unmatched advertisements so changing the credential
+// store can make them eligible without restarting the browser.
+struct ResolvedReceiver {
+    let name: String
+    let link: ReceiverLink
+    let address: String
+    let advertisement: DiscoveryAdvertisement
+
+    func pairingOffer(matching peers: [StoredPeer]) -> PairingOffer? {
+        guard link.kind == .lan, let receiverName = advertisement.pairName,
+              !peers.contains(where: { $0.matches(advertisement) }) else { return nil }
+        return PairingOffer(instance: name, link: link, address: address, nonce: advertisement.nonce,
+                            receiverName: receiverName)
+    }
+
+    func choice(matching peers: [StoredPeer]) -> ReceiverChoice? {
+        let credential: ReceiverChoice.Credential
+        if let peer = peers.first(where: { $0.matches(advertisement) }) {
+            credential = .paired(peer)
+        } else if link.kind == .cable, let code = advertisement.code {
+            credential = .session(code)
+        } else {
+            return nil
+        }
+        return ReceiverChoice(name: name, link: link, address: address, port: DiscoveryProfile.port, credential: credential)
+    }
 }
 
 enum DiscoveryProfile {
     static let type = "_locachy-ext._tcp"
     static let domain = "local."
     static let port: UInt16 = 27183
-    private static let allowedTXTKeys: Set<String> = ["pv", "extended", "pair", "code", "hostid", "paired"]
+    private static let tagKeys = ["t0", "t1", "t2"]
+    private static let allowedTXTKeys = Set(["pv", "n", "code", "pair", "name"] + tagKeys)
+    private static let tagsPerField = 15
+    private static let maxTags = 32
+    // Three 240-character tag fields plus pv, nonce, code, pair, name and DNS-SD length bytes.
+    static let maxTXTBytes = 1024
 
     static func validName(_ name: String) -> Bool {
         !name.isEmpty && name.utf8.count <= 63
             && name.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7f }
     }
 
-    static func validHostID(_ value: String) -> Bool {
-        let bytes = Array(value.utf8)
-        guard bytes.count >= 8 && bytes.count <= 64 else { return false }
-        return bytes.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39)
-                || (b >= 0x41 && b <= 0x5a)
-                || (b >= 0x61 && b <= 0x7a)
-                || b == 0x5f || b == 0x2d
-        }
-    }
-
-    static func parseTXT(_ data: Data) -> DiscoveryAdvertisement? {
-        guard !data.isEmpty, data.count <= 512 else { return nil }
+    static func parseTXT(_ data: Data, link: LinkKind = .cable) -> DiscoveryAdvertisement? {
+        guard !data.isEmpty, data.count <= maxTXTBytes else { return nil }
         let bytes = Array(data)
         var offset = 0, fields: [String: String] = [:]
         while offset < bytes.count {
@@ -70,48 +145,47 @@ enum DiscoveryProfile {
                   field.utf8.allSatisfy({ $0 >= 0x20 && $0 < 0x7f }) else { return nil }
             offset += count
             let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard pair.count == 2, fields[String(pair[0]).lowercased()] == nil else { return nil }
-            fields[String(pair[0]).lowercased()] = String(pair[1])
+            guard pair.count == 2 else { return nil }
+            let key = pair[0].lowercased() // DNS-SD TXT keys are case-insensitive.
+            guard allowedTXTKeys.contains(key), fields[key] == nil else { return nil }
+            // Retain the key for duplicate detection, but never parse or save a
+            // LAN code, and never offer pairing over the cable.
+            let ignored = link == .lan ? key == "code" : key == "pair" || key == "name"
+            fields[key] = ignored ? "" : String(pair[1])
         }
-        guard Set(fields.keys).isSubset(of: allowedTXTKeys),
-              fields["pv"] == "3", fields["extended"] == "1", fields["pair"] == "psk128" else {
-            return nil
+        var pairName: String?
+        if link == .lan, fields["pair"] != nil || fields["name"] != nil {
+            // An open pairing window advertises both keys, or neither.
+            guard fields["pair"] == "1", let name = Wire.wireName(fields["name"], allowEmpty: false) else { return nil }
+            pairName = name
         }
+        guard fields["pv"] == "4", let nonceHex = fields["n"],
+              nonceHex.utf8.count == PSKDerivation.nonceBytes * 2,
+              let nonce = Wire.decodeHex(nonceHex) else { return nil }
 
-        let hostID: String?
-        if let rawHostID = fields["hostid"] {
-            guard validHostID(rawHostID) else { return nil }
-            hostID = rawHostID
-        } else {
-            hostID = nil
-        }
-
-        let paired: Bool
-        if let rawPaired = fields["paired"] {
-            guard rawPaired == "0" || rawPaired == "1" else { return nil }
-            paired = rawPaired == "1"
-        } else {
-            paired = false
-        }
-
-        let code: String?
-        if let rawCode = fields["code"] {
-            var raw = Array(rawCode.utf8)
-            defer { PairingCode.zero(&raw) }
-            guard var decoded = try? raw.withUnsafeBufferPointer({ try PairingCode.decode($0) }) else {
-                return nil
+        let tagBytes = PSKDerivation.tagBytes
+        var tags = Set<Data>()
+        var tagCount = 0
+        for (index, field) in tagKeys.enumerated() {
+            guard let hex = fields[field] else { continue }
+            let length = hex.utf8.count
+            guard tagCount == index * tagsPerField, length > 0,
+                  length <= tagsPerField * tagBytes * 2, length.isMultiple(of: tagBytes * 2),
+                  let decoded = Wire.decodeHex(hex) else { return nil }
+            tagCount += decoded.count / tagBytes
+            guard tagCount <= maxTags else { return nil }
+            for offset in stride(from: 0, to: decoded.count, by: tagBytes) {
+                tags.insert(Data(decoded[offset..<offset + tagBytes]))
             }
-            decoded.resetBytes(in: 0..<decoded.count)
-            code = rawCode
-        } else {
-            code = nil
         }
 
-        guard code != nil || (paired && hostID != nil) else { return nil }
-        return DiscoveryAdvertisement(code: code, hostID: hostID, paired: paired)
+        let code = link == .cable ? fields["code"] : nil
+        if let code {
+            guard var decoded = try? PeerStore.decodePSK(code) else { return nil }
+            decoded.resetBytes(in: 0..<decoded.count)
+        }
+        return DiscoveryAdvertisement(nonce: nonce, tags: tags, code: code, pairName: pairName)
     }
-
-    static func validTXT(_ data: Data) -> Bool { parseTXT(data) != nil }
 
     static func address(_ source: sockaddr_in6, on index: UInt32) -> String? {
         guard source.sin6_family == sa_family_t(AF_INET6), index != 0,
@@ -125,11 +199,6 @@ enum DiscoveryProfile {
         var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
         guard inet_ntop(AF_INET6, &address, &text, socklen_t(text.count)) != nil else { return nil }
         return String(cString: text)
-    }
-
-    static func preferred(_ choices: [ReceiverChoice], previous: String?) -> String? {
-        if let previous, choices.contains(where: { $0.id == previous }) { return previous }
-        return choices.count == 1 ? choices.first?.id : nil
     }
 }
 
@@ -182,38 +251,21 @@ struct ReconnectBackoff {
 // unicast DNS resolver, multicast reflection or discovery fallback exists.
 final class ReceiverDiscovery {
     private var browsers: [UInt32: LinkBrowser] = [:]
-    private var lastLinks: [CableLink] = []
-    var onChange: (([ReceiverChoice]) -> Void)?
+    private var lastLinks: [ReceiverLink] = []
+    var onChange: (([ResolvedReceiver]) -> Void)?
     var onError: ((String, Bool) -> Void)?
 
-    func update(_ links: [CableLink], forceRestart: Bool = false) {
-        lastLinks = links
-        let wanted = Dictionary(links.prefix(16).map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
-        for (index, browser) in Array(browsers) where forceRestart || wanted[index] != browser.link {
-            browser.stop(); browsers.removeValue(forKey: index)
-        }
-        for link in wanted.values where browsers[link.index] == nil {
-            let browser = LinkBrowser(link: link)
-            browser.onChange = { [weak self] in self?.changed() }
-            browser.onError = { [weak self] message, isPolicy in self?.onError?(message, isPolicy) }
-            browsers[link.index] = browser
-            browser.start()
-        }
-        changed()
-    }
-
-    // Re-issues DNSServiceBrowse on already-active links without tearing down
-    // already-resolved receivers (e.g. when a second Thunderbolt port or dock
-    // peer comes up on the same bridge0).
-    func refresh(_ links: [CableLink]) {
+    // Refresh existing browsers without dropping their resolved offers. This
+    // also finds new dock peers on an already active cable bridge.
+    func update(_ links: [ReceiverLink], refresh: Bool = false) {
         lastLinks = links
         let wanted = Dictionary(links.prefix(16).map { ($0.index, $0) }, uniquingKeysWith: { first, _ in first })
         for (index, browser) in Array(browsers) where wanted[index] != browser.link {
             browser.stop(); browsers.removeValue(forKey: index)
         }
         for link in wanted.values {
-            if let existing = browsers[link.index] {
-                existing.refreshBrowse()
+            if let browser = browsers[link.index] {
+                if refresh { browser.refreshBrowse() }
             } else {
                 let browser = LinkBrowser(link: link)
                 browser.onChange = { [weak self] in self?.changed() }
@@ -226,12 +278,15 @@ final class ReceiverDiscovery {
     }
 
     func restart() {
-        update(lastLinks, forceRestart: true)
+        for browser in browsers.values { browser.stop() }
+        browsers.removeAll()
+        update(lastLinks)
     }
 
     private func changed() {
-        let choices = browsers.values.flatMap { $0.choices }.sorted { $0.id < $1.id }
-        onChange?(Array(choices.prefix(64)))
+        let receivers = browsers.values.flatMap { $0.receivers }
+            .sorted { ($0.link.index, $0.name) < ($1.link.index, $1.name) }
+        onChange?(receivers)
     }
 
     func stop() {
@@ -252,12 +307,12 @@ enum DiscoveryErrorClassifier {
         if isPolicyDenied(code) {
             return "Local Network access was denied. Enable it for this app in System Settings → Privacy & Security → Local Network."
         }
-        return "Thunderbolt discovery failed (DNS-SD error \(code)). Retry after the link is ready."
+        return "Receiver discovery failed (DNS-SD error \(code)). Retry when the link is ready."
     }
 }
 
 private final class LinkBrowser {
-    let link: CableLink
+    let link: ReceiverLink
     private var ref: DNSServiceRef?
     private var services: [String: DiscoveredService] = [:]
     private var retryWork: DispatchWorkItem?
@@ -265,9 +320,9 @@ private final class LinkBrowser {
     private var stopped = false
     var onChange: (() -> Void)?
     var onError: ((String, Bool) -> Void)?
-    var choices: [ReceiverChoice] { services.values.compactMap { $0.choice } }
+    var receivers: [ResolvedReceiver] { services.values.compactMap { $0.receiver } }
 
-    init(link: CableLink) { self.link = link }
+    init(link: ReceiverLink) { self.link = link }
 
     func start() {
         guard !stopped else { return }
@@ -324,7 +379,7 @@ private final class LinkBrowser {
     // Backoff restarts only after a receiver actually resolves, so a receiver that
     // is listed but never resolvable cannot cause a tight restart loop.
     private func serviceChanged() {
-        if services.values.contains(where: { $0.choice != nil }) { restartDelay = 1.5 }
+        if services.values.contains(where: { $0.receiver != nil }) { restartDelay = 1.5 }
         onChange?()
     }
 
@@ -356,7 +411,7 @@ private final class LinkBrowser {
 
     func refreshBrowse() {
         guard !stopped else { return }
-        for (name, service) in Array(services) where service.choice == nil || !service.isActive {
+        for (name, service) in Array(services) where service.receiver == nil || !service.isActive {
             service.stop()
             services.removeValue(forKey: name)
         }
@@ -374,9 +429,12 @@ private final class LinkBrowser {
 }
 
 private final class DiscoveredService {
-    let link: CableLink
+    let link: ReceiverLink
     let name: String
-    var choice: ReceiverChoice?
+    var receiver: ResolvedReceiver? {
+        guard let advertisement, let address = knownAddresses.first else { return nil }
+        return ResolvedReceiver(name: name, link: link, address: address, advertisement: advertisement)
+    }
     var onChange: (() -> Void)?
     var onError: ((String, Bool) -> Void)?
     var onInvalidated: ((Bool) -> Void)?
@@ -389,7 +447,7 @@ private final class DiscoveredService {
     private var stopped = false
     var isActive: Bool { !stopped && resolve != nil }
 
-    init(link: CableLink, name: String) { self.link = link; self.name = name }
+    init(link: ReceiverLink, name: String) { self.link = link; self.name = name }
     func start() {
         guard !stopped else { return }
         let status = DNSServiceResolve(&resolve, DNSServiceFlags(kDNSServiceFlagsForceMulticast), link.index,
@@ -424,31 +482,22 @@ private final class DiscoveredService {
 
     private func resolved(target: String, port: UInt16, txt: Data) {
         guard !stopped else { return }
-        guard port == DiscoveryProfile.port, let adv = DiscoveryProfile.parseTXT(txt), target.utf8.count <= 253,
+        guard port == DiscoveryProfile.port, let adv = DiscoveryProfile.parseTXT(txt, link: link.kind), target.utf8.count <= 253,
               target.lowercased().hasSuffix(".local."), !target.contains("%"),
               target.utf8.allSatisfy({ $0 >= 0x20 && $0 != 0x7f }) else {
             if let addresses = addresses { DNSServiceRefDeallocate(addresses) }; addresses = nil
-            host = ""; advertisement = nil; knownAddresses.removeAll(); choice = nil; onChange?()
+            host = ""; advertisement = nil; knownAddresses.removeAll(); onChange?()
             return
         }
+        let changed = advertisement != adv
         advertisement = adv
         if host == target, addresses != nil {
-            if let existing = choice,
-               existing.code != adv.code || existing.hostID != adv.hostID || existing.paired != adv.paired {
-                choice = ReceiverChoice(id: existing.id, name: existing.name, link: existing.link,
-                                        address: existing.address, port: existing.port,
-                                        code: adv.code, hostID: adv.hostID, paired: adv.paired)
-                onChange?()
-            } else if choice == nil, let addr = knownAddresses.first {
-                choice = ReceiverChoice(id: "\(link.index)/\(name)", name: name, link: link, address: addr,
-                                        port: DiscoveryProfile.port, code: adv.code, hostID: adv.hostID, paired: adv.paired)
-                onChange?()
-            }
+            if changed && receiver != nil { onChange?() }
             return
         }
         if let addresses = addresses { DNSServiceRefDeallocate(addresses) }; addresses = nil
         knownAddresses.removeAll()
-        choice = nil; onChange?()
+        onChange?()
         host = target
         let status = DNSServiceGetAddrInfo(&addresses, DNSServiceFlags(kDNSServiceFlagsForceMulticast), link.index,
             DNSServiceProtocol(kDNSServiceProtocol_IPv6), target,
@@ -473,34 +522,18 @@ private final class DiscoveredService {
     private func address(_ text: String, add: Bool, ttl: UInt32) {
         guard !stopped else { return }
         if !add || ttl == 0 {
+            let selected = knownAddresses.first == text
             knownAddresses.removeAll { $0 == text }
-            if choice?.address == text {
-                if let fallback = knownAddresses.first, let adv = advertisement {
-                    choice = ReceiverChoice(id: "\(link.index)/\(name)", name: name, link: link, address: fallback,
-                                            port: DiscoveryProfile.port, code: adv.code, hostID: adv.hostID, paired: adv.paired)
-                } else {
-                    choice = nil
-                }
-                onChange?()
-            }
+            if selected { onChange?() }
             return
         }
-        guard let adv = advertisement else { return }
+        guard advertisement != nil else { return }
         timeout?.cancel(); timeout = nil
-        let isNewAddress = !knownAddresses.contains(text)
-        if isNewAddress {
-            // Prefer a newly announced link-local IPv6 address so a receiver that
-            // changes address after replug/reboot takes effect before the old TTL
-            // expires, without flipping back and forth between already-known ones.
-            knownAddresses.insert(text, at: 0)
-            if knownAddresses.count > 8 { knownAddresses.removeLast(knownAddresses.count - 8) }
-        }
-        guard choice == nil || isNewAddress else { return }
-        let selected = isNewAddress ? text : (knownAddresses.first ?? text)
-        let updated = ReceiverChoice(id: "\(link.index)/\(name)", name: name, link: link, address: selected,
-                                     port: DiscoveryProfile.port, code: adv.code, hostID: adv.hostID, paired: adv.paired)
-        guard choice != updated else { return }
-        choice = updated
+        guard !knownAddresses.contains(text) else { return }
+        // Prefer a newly announced link-local IPv6 address so a receiver that
+        // changes address after replug/reboot moves before the old TTL expires.
+        knownAddresses.insert(text, at: 0)
+        if knownAddresses.count > 8 { knownAddresses.removeLast(knownAddresses.count - 8) }
         // No local TTL timer: the long-lived GetAddrInfo query reports expiry as a
         // removal, while cache refreshes never repeat the Add event, so a local timer
         // would drop a live receiver. Cable loss is handled by LinkWatcher, which
@@ -520,69 +553,9 @@ private final class DiscoveredService {
         if let resolve = resolve { DNSServiceRefDeallocate(resolve) }; resolve = nil
         if let addresses = addresses { DNSServiceRefDeallocate(addresses) }; addresses = nil
         knownAddresses.removeAll()
-        choice = nil
+        advertisement = nil
     }
     deinit { stop() }
-}
-
-// Tracks receivers manually disconnected from the Mac so they stay disconnected
-// across the receiver's brief cancel/re-advertise bounce after a session ends,
-// while automatically re-arming auto-connect once the receiver actually leaves
-// discovery (for example after quitting extdisplay on Linux).
-struct ManualDisconnectTracker {
-    static let defaultAbsenceClearDelay: TimeInterval = 8.0
-    private let absenceClearDelay: TimeInterval
-    private var disconnectedKeys = Set<String>()
-    private var absentSince: [String: TimeInterval] = [:]
-
-    init(absenceClearDelay: TimeInterval = ManualDisconnectTracker.defaultAbsenceClearDelay) {
-        self.absenceClearDelay = absenceClearDelay
-    }
-
-    func contains(_ key: String) -> Bool {
-        disconnectedKeys.contains(key)
-    }
-
-    var isEmpty: Bool {
-        disconnectedKeys.isEmpty
-    }
-
-    mutating func markDisconnected(_ key: String) {
-        disconnectedKeys.insert(key)
-        absentSince.removeValue(forKey: key)
-    }
-
-    mutating func clear(_ key: String) {
-        disconnectedKeys.remove(key)
-        absentSince.removeValue(forKey: key)
-    }
-
-    mutating func clearAll() {
-        disconnectedKeys.removeAll()
-        absentSince.removeAll()
-    }
-
-    @discardableResult
-    mutating func reconcile(presentKeys: Set<String>, now: TimeInterval) -> TimeInterval? {
-        var soonestRemaining: TimeInterval?
-        for key in Array(disconnectedKeys) {
-            if presentKeys.contains(key) {
-                absentSince.removeValue(forKey: key)
-                continue
-            }
-            let since = absentSince[key] ?? now
-            absentSince[key] = since
-            let elapsed = now - since
-            if elapsed >= absenceClearDelay {
-                disconnectedKeys.remove(key)
-                absentSince.removeValue(forKey: key)
-            } else {
-                let remaining = absenceClearDelay - elapsed
-                soonestRemaining = soonestRemaining.map { min($0, remaining) } ?? remaining
-            }
-        }
-        return soonestRemaining
-    }
 }
 
 // Selects the most human-readable label for a receiver across the menu bar and

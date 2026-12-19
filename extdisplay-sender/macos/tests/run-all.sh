@@ -161,7 +161,7 @@ trap - EXIT
 rm -f "$OUT/tests/protocol-tests"
 xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
     -sdk "$(xcrun --sdk macosx --show-sdk-path)" -framework AppKit -framework Carbon \
-    "$HERE/sources/Wire.swift" "$HERE/sources/PairingCode.swift" \
+    "$HERE/sources/Wire.swift" "$HERE/sources/PairingCode.swift" "$HERE/sources/PairingWire.swift" \
     "$HERE/sources/HidHelperProtocol.swift" "$HERE/sources/KeyMap.swift" \
     "$HERE/sources/VirtualKeyboardClient.swift" "$HERE/sources/Input.swift" \
     "$HERE/tests/ProtocolTests.swift" -o "$OUT/tests/protocol-tests"
@@ -188,7 +188,7 @@ xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos
     -framework CoreGraphics -framework CoreImage -framework CoreVideo -framework Metal -framework MetalPerformanceShaders \
     "$OUT/generated/Mac/OriginRestore.swift" "$OUT/generated/Mac/VirtualCanvasSizing.swift" \
     "$OUT/generated/Mac/VirtualDisplay.swift" "$HERE/sources/UpstreamLog.swift" \
-    "$HERE/sources/Wire.swift" "$HERE/sources/DisplayModeDB.swift" "$HERE/sources/DisplayIdentity.swift" \
+    "$HERE/sources/Wire.swift" "$HERE/sources/PairingCode.swift" "$HERE/sources/DisplayModeDB.swift" "$HERE/sources/DisplayIdentity.swift" \
     "$HERE/sources/FramePipeline.swift" \
     "$HERE/tests/DisplayModeTests.swift" -o "$OUT/tests/display-mode-tests"
 "$OUT/tests/display-mode-tests"

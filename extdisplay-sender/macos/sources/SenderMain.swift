@@ -6,8 +6,9 @@ struct Options {
     enum Mode {
         case graphical
         case check
-        case connect(endpoint: CableEndpoint, identity: String, hostID: String?)
+        case connect(endpoint: ReceiverEndpoint, hostID: String?)
         case importPeer(token: String?)
+        case pairCode(interface: String?)
         case listPeers
         case forgetPeer(hostID: String)
     }
@@ -23,6 +24,17 @@ struct Options {
             mode = .importPeer(token: arguments[1] == "-" ? nil : arguments[1])
             return
         }
+        if arguments.first == "--pair-code" {
+            // The code is read from stdin only, never from argv.
+            guard arguments.count >= 2, arguments[1] == "-" else { throw SenderError(Self.usage) }
+            switch Array(arguments.dropFirst(2)) {
+            case []: mode = .pairCode(interface: nil)
+            case let rest where rest.count == 2 && rest[0] == "--interface" && LinkInterfaces.validName(rest[1]):
+                mode = .pairCode(interface: rest[1])
+            default: throw SenderError(Self.usage)
+            }
+            return
+        }
         if arguments.count == 2 && arguments[0] == "--forget-peer" {
             mode = .forgetPeer(hostID: arguments[1])
             return
@@ -31,7 +43,7 @@ struct Options {
         var index = 0
         while index < arguments.count {
             let name = arguments[index]
-            guard ["--interface", "--address", "--port", "--identity", "--host-id"].contains(name),
+            guard ["--interface", "--address", "--port", "--host-id"].contains(name),
                   index + 1 < arguments.count,
                   values[name] == nil else { throw SenderError(Self.usage) }
             values[name] = arguments[index + 1]
@@ -40,22 +52,22 @@ struct Options {
         guard let interface = values["--interface"], let address = values["--address"],
               let portText = values["--port"], let port = UInt16(portText)
         else { throw SenderError(Self.usage) }
-        let identity = values["--identity"] ?? Wire.identity
-        guard PeerStore.validIdentity(identity) else { throw SenderError("Invalid PSK identity") }
         let hostID = values["--host-id"]
-        if let hostID, !PeerStore.validHostID(hostID) { throw SenderError("Invalid host identifier") }
-        let endpoint = try CableEndpoint(host: address, port: port, interface: interface)
-        mode = .connect(endpoint: endpoint, identity: identity, hostID: hostID)
+        if let hostID, !Wire.validHostID(hostID) { throw SenderError("Invalid host identifier") }
+        let endpoint = try ReceiverEndpoint(host: address, port: port, interface: interface)
+        mode = .connect(endpoint: endpoint, hostID: hostID)
     }
 
     static let usage = """
     usage: locachy-macos-sender
-           locachy-macos-sender --interface IFACE --address LINK_LOCAL --port PORT [--identity ID] [--host-id HOSTID]
+           locachy-macos-sender --interface IFACE --address LINK_LOCAL --port PORT [--host-id HOSTID]
+           (Uses the stored credential for HOSTID, or reads the session code without --host-id.)
+           locachy-macos-sender --pair-code - [--interface IFACE]   (8-digit code read from stdin)
            locachy-macos-sender --pair-token -        (token read from stdin)
            locachy-macos-sender --list-peers
            locachy-macos-sender --forget-peer HOSTID
            locachy-macos-sender --check
-    No arguments opens automatic Thunderbolt discovery and the connection window.
+    No arguments opens automatic cable and LAN discovery and the connection window.
     """
 }
 
@@ -64,33 +76,55 @@ final class Sender {
     private static let inputTypes: Set<String> = [
         "key", "pointer", "button", "scroll", "cancel", "touch", "tablet", "capsLockToggle", "capsLockState"
     ]
-    private let endpoint: CableEndpoint
+    private let endpoint: ReceiverEndpoint
     private let transport: SecureTransport
     private let inputCoordinator: InputCoordinator
-    private let discoveredHostID: String?
+    private let storedHostID: String?
     private let captureLock = NSLock()
     private var capture: CaptureSession?
     private var inputCapture: CaptureSession?
-    private var activePanel: Panel?
     private var startTask: Task<Void, Never>?
     private var finished = false
+    var onHeld: ((String) -> Void)?
+    // A link handoff may defer hello delivery until the old display has torn down.
+    var deliverHello: ((@escaping () -> Void) -> Void)?
+    var onStarting: ((Panel) -> Void)?
     var onActive: ((Panel) -> Void)?
+    var onReleasing: (() -> Void)?
     var onPairGrant: ((String, String, String, String) -> Void)?
-    var onEnd: ((String, Int32, Bool) -> Void)?
+    // A cable receiver remembered this session-code sender; store it like a pairing.
+    var onRemembered: ((PairingResult) -> Void)?
+    var onEnd: ((String, Int32, Bool, ReceiverSession.Redial?) -> Void)?
 
-    init(endpoint: CableEndpoint, key: Data, identity: String = Wire.identity,
-         discoveredHostID: String? = nil,
+    convenience init(endpoint: ReceiverEndpoint, peer: StoredPeer) throws {
+        var key = try PeerStore.decodePSK(peer.pskBase32)
+        defer { key.resetBytes(in: 0..<key.count) }
+        try self.init(endpoint: endpoint, key: key, storedHostID: peer.hostID)
+    }
+
+    init(endpoint: ReceiverEndpoint, key: Data, storedHostID: String? = nil,
          inputCoordinator: InputCoordinator = .shared) throws {
-        // Revalidate immediately before dialing, including bridge members and
-        // the interface index. Advertisements are not authorization.
-        try LinkInterfaces.require(endpoint.interface, index: endpoint.interfaceIndex)
+        // Revalidate the interface immediately before dialing. Discovery is not authorization.
+        try LinkInterfaces.require(endpoint)
         self.endpoint = endpoint
         self.inputCoordinator = inputCoordinator
-        self.discoveredHostID = discoveredHostID
-        transport = try SecureTransport(endpoint: endpoint, key: key, identity: identity)
-        transport.onControl = { [weak self] object in
+        self.storedHostID = storedHostID
+        let identity = storedHostID == nil ? Wire.identity : try PSKDerivation.pairedIdentity(psk: key)
+        transport = try SecureTransport(endpoint: endpoint, key: key, identity: identity, storedHostID: storedHostID)
+        transport.onControl = { [weak self] event, object in
             guard let self else { return }
-            if let type = object["type"] as? String {
+            switch event {
+            case .remember:
+                // The person at the receiver decides; this Mac only offers its name.
+                self.transport.sendLobby(.rememberName(PeerStore.shared.rememberName))
+                return
+            case .remembered(let result):
+                // The receiver has already saved its side; store ours even if this connection ends now.
+                DispatchQueue.main.async { [weak self] in self?.onRemembered?(result) }
+                return
+            default: break
+            }
+            if case .control = event, let type = object["type"] as? String {
                 if type == "ping" {
                     // Reply on the transport queue directly so main-thread work never stalls keepalive.
                     var pong: [String: Any] = ["type": "pong", "mt": Int(Date().timeIntervalSince1970 * 1000)]
@@ -112,10 +146,25 @@ final class Sender {
                     return
                 }
             }
-            DispatchQueue.main.async { [weak self] in self?.control(object) }
+            DispatchQueue.main.async { [weak self] in
+                if case .start = event, let deliverHello = self?.deliverHello {
+                    deliverHello { [weak self] in self?.control(event, object) }
+                    return
+                }
+                self?.control(event, object)
+            }
         }
-        transport.onEnd = { [weak self] reason, authFailed in
-            DispatchQueue.main.async { self?.finish(reason, code: 1, authFailed: authFailed) }
+        transport.onReleasing = { [weak self] in
+            self?.removeInputCapture()
+            DispatchQueue.main.async { [weak self] in
+                guard let self, !self.finished else { return }
+                self.startTask?.cancel()
+                self.onReleasing?()
+            }
+        }
+        transport.onEnd = { [weak self] reason, authFailed, redial in
+            self?.removeInputCapture()
+            DispatchQueue.main.async { self?.finish(reason, code: redial == nil ? 1 : 0, authFailed: authFailed, redial: redial) }
         }
     }
 
@@ -144,70 +193,76 @@ final class Sender {
         }
     }
 
-    private func control(_ object: [String: Any]) {
-        guard !finished, let type = object["type"] as? String else { return }
-        do {
-            switch type {
-            case "hello":
-                let panel = try Panel(hello: object, discoveredHostID: discoveredHostID)
-                if let current = activePanel {
-                    if current != panel { finish("Receiver panel changed; reconnect to resize", code: 0) }
-                    return
+    private func control(_ event: ReceiverSession.Event, _ object: [String: Any]) {
+        guard !finished else { return }
+        switch event {
+        case .held(let showing): onHeld?(showing)
+        case .start(let panel):
+            onStarting?(panel)
+            if let hostID = panel.hostID,
+               let grantIdentity = panel.peerGrantIdentity,
+               let grantCode = panel.peerGrantCode {
+                onPairGrant?(hostID, panel.displayLabel, grantIdentity, grantCode)
+            }
+            let acceptedInput = Wire.capabilities + Wire.optionalCapabilities.filter { panel.supportedInput.contains($0) }
+            transport.sendObject(["type": "welcome", "locachy": 1, "extended": true, "input": acceptedInput])
+            let session = CaptureSession(
+                transport: transport,
+                panel: panel,
+                hostIDOverride: storedHostID,
+                inputCoordinator: inputCoordinator
+            )
+            capture = session
+            captureLock.lock()
+            inputCapture = session
+            captureLock.unlock()
+            startTask = Task { @MainActor in
+                do {
+                    try await session.start()
+                    if !self.finished, !Task.isCancelled { self.onActive?(panel) }
+                } catch {
+                    if !Task.isCancelled { self.finish(String(describing: error), code: 1) }
                 }
-                activePanel = panel
-                if let hostID = panel.hostID,
-                   let grantIdentity = panel.peerGrantIdentity,
-                   let grantCode = panel.peerGrantCode {
-                    onPairGrant?(hostID, panel.displayLabel, grantIdentity, grantCode)
-                }
-                let acceptedInput = Wire.capabilities + Wire.optionalCapabilities.filter { panel.supportedInput.contains($0) }
-                transport.sendObject(["type": "welcome", "locachy": 1, "extended": true, "input": acceptedInput])
-                let session = CaptureSession(
-                    transport: transport,
-                    panel: panel,
-                    hostIDOverride: discoveredHostID,
-                    inputCoordinator: inputCoordinator
-                )
-                capture = session
-                captureLock.lock()
-                inputCapture = session
-                captureLock.unlock()
-                startTask = Task { @MainActor in
-                    do {
-                        try await session.start()
-                        if !self.finished { self.onActive?(panel) }
-                    } catch { self.finish(String(describing: error), code: 1) }
-                }
+            }
+        case .resize: finish("Receiver panel changed; reconnect to resize", code: 0)
+        case .control(let panel):
+            switch object["type"] as? String {
             case "pairGrant":
-                guard let panel = activePanel,
-                      let hostID = (object["hostId"] as? String ?? object["hostid"] as? String ?? panel.hostID),
-                      PeerStore.validHostID(hostID),
+                guard let hostID = (object["hostId"] as? String ?? object["hostid"] as? String ?? panel.hostID),
+                      Wire.validHostID(hostID),
                       let grantIdentity = (object["peerIdentity"] as? String ?? object["identity"] as? String),
                       PeerStore.validIdentity(grantIdentity),
                       let grantCode = (object["peerKey"] as? String ?? object["peerCode"] as? String ?? object["code"] as? String)
-                else { break }
-                var decoded = try PeerStore.decodePSK(grantCode)
-                decoded.resetBytes(in: 0..<decoded.count)
-                let label = PeerStore.sanitizeDisplayName(object["name"] as? String, fallback: panel.displayLabel)
-                onPairGrant?(hostID, label, grantIdentity, grantCode)
-            case "ping":
-                var pong: [String: Any] = ["type": "pong", "mt": Int(Date().timeIntervalSince1970 * 1000)]
-                if object["t"] != nil { pong["t"] = try Wire.integer(object, "t", 0...Int.max) }
-                transport.sendObject(pong)
-            case "kf": capture?.requestKeyframe()
+                else { return }
+                do {
+                    var decoded = try PeerStore.decodePSK(grantCode)
+                    decoded.resetBytes(in: 0..<decoded.count)
+                    let label = Wire.printableName(object["name"] as? String, fallback: panel.displayLabel)
+                    onPairGrant?(hostID, label, grantIdentity, grantCode)
+                } catch { finish(String(describing: error), code: 1) }
             case "closing", "sleeping": finish("Receiver ended the session", code: 0)
             default: break
             }
-        } catch { finish(String(describing: error), code: 1) }
+        case .redial, .remember, .remembered, .frameShown, .ignore: break // Already handled on the transport queue.
+        }
     }
 
-    func stop(_ reason: String = "Stopped by the Mac") { finish(reason, code: 0) }
-    private func finish(_ reason: String, code: Int32, authFailed: Bool = false) {
+    func sendLobby(_ command: LobbyCommand) {
         guard !finished else { return }
-        finished = true
+        transport.sendLobby(command)
+    }
+
+    private func removeInputCapture() {
         captureLock.lock()
         inputCapture = nil
         captureLock.unlock()
+    }
+
+    func stop(_ reason: String = "Stopped by the Mac") { finish(reason, code: 0) }
+    private func finish(_ reason: String, code: Int32, authFailed: Bool = false, redial: ReceiverSession.Redial? = nil) {
+        guard !finished else { return }
+        finished = true
+        removeInputCapture()
         // Close the transport immediately so a dead or superseded cable link
         // stops waiting on peer I/O while CaptureSession finishes teardown.
         transport.stop(reason)
@@ -224,7 +279,7 @@ final class Sender {
             }
             // The same cleanup serves both GUI retry and the one-shot CLI.
             try? await Task.sleep(for: .milliseconds(250))
-            self.onEnd?(reason, code, authFailed)
+            self.onEnd?(reason, code, authFailed, redial)
         }
     }
 }
@@ -249,6 +304,13 @@ enum SenderMain {
                 try PeerStore.shared.save(peer)
                 print("Saved pairing credential for \(peer.displayName) (host=\(peer.hostID), identity=\(peer.identity))")
                 exit(0)
+            case .pairCode(let interface):
+                var code = try PairingCode.readPairingDigits()
+                try Spake2PlusProver.requireLibrary()
+                let command = CodePairingCommand(code: code, interface: interface)
+                PairingCode.zero(&code)
+                command.run()
+                withExtendedLifetime(command) { dispatchMain() }
             case .listPeers:
                 let peers = PeerStore.shared.all()
                 if peers.isEmpty {
@@ -260,8 +322,8 @@ enum SenderMain {
                 }
                 exit(0)
             case .forgetPeer(let hostID):
-                guard PeerStore.validHostID(hostID) else { throw SenderError("Invalid host identifier") }
-                if PeerStore.shared.remove(hostID: hostID) {
+                guard Wire.validHostID(hostID) else { throw SenderError("Invalid host identifier") }
+                if try PeerStore.shared.remove(hostID: hostID) {
                     print("Removed stored credential for \(hostID)")
                     exit(0)
                 } else {
@@ -275,22 +337,32 @@ enum SenderMain {
                 app.delegate = controller
                 app.setActivationPolicy(.accessory)
                 withExtendedLifetime(controller) { app.run() }
-            case .connect(let endpoint, let cliIdentity, let hostID):
+            case .connect(let endpoint, let hostID):
                 guard #available(macOS 14.0, *) else { throw SenderError("macOS 14 or later is required") }
-                try LinkInterfaces.require(endpoint.interface, index: endpoint.interfaceIndex)
-                let resolvedIdentity: String
-                var key: Data
-                if let hostID, let stored = PeerStore.shared.lookup(hostID: hostID), cliIdentity == Wire.identity {
-                    key = try PeerStore.decodePSK(stored.pskBase32)
-                    resolvedIdentity = stored.identity
+                try LinkInterfaces.require(endpoint)
+                let sender: Sender
+                if let hostID {
+                    guard let peer = PeerStore.shared.lookup(hostID: hostID) else {
+                        throw SenderError("No stored credential for \(hostID); import its pairing token or omit --host-id to enter the current cable code")
+                    }
+                    sender = try Sender(endpoint: endpoint, peer: peer)
                 } else {
-                    key = try PairingCode.read()
-                    resolvedIdentity = cliIdentity
+                    var key = try PairingCode.read()
+                    defer { key.resetBytes(in: 0..<key.count) }
+                    sender = try Sender(endpoint: endpoint, key: key)
                 }
-                defer { key.resetBytes(in: 0..<key.count) }
-                let sender = try Sender(endpoint: endpoint, key: key, identity: resolvedIdentity, discoveredHostID: hostID)
-                key.resetBytes(in: 0..<key.count)
-                sender.onEnd = { _, code, _ in
+                sender.onHeld = { showing in
+                    SenderLog.info(showing.isEmpty ? "Receiver is waiting to be chosen" : "Receiver is showing \(showing)")
+                }
+                sender.onRemembered = { result in
+                    do {
+                        let peer = try PeerStore.shared.save(result)
+                        SenderLog.info("Remembered by \(result.name) (host=\(peer.hostID))")
+                    } catch {
+                        SenderLog.info("\(result.name) remembered this Mac, but the credential could not be stored: \(error)")
+                    }
+                }
+                sender.onEnd = { _, code, _, _ in
                     InputCoordinator.shared.shutdown()
                     exit(code)
                 }

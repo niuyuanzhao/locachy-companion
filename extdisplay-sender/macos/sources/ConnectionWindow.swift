@@ -21,18 +21,31 @@ struct PermissionState: Equatable {
 final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
     private enum SessionState: Equatable {
         case connecting
-        case active(String) // display label
+        case held(String) // showing
+        case starting(String) // display label
+        case active(String)
+        case releasing
+
+        var action: LobbyCommand? {
+            switch self {
+            case .held: return .request
+            case .starting, .active: return .release
+            default: return nil
+            }
+        }
+
+        var isActive: Bool {
+            if case .active = self { return true }
+            return false
+        }
     }
 
     private struct ActiveSession {
-        let key: String
         let sender: Sender
-        var choice: ReceiverChoice
+        let choice: ReceiverChoice
         var state: SessionState
-        let usingStoredCredential: Bool
-        var rememberOnActive: Bool
-        var pendingIdentity: String?
-        var pendingCode: String?
+
+        var usingStoredCredential: Bool { choice.credential.peer != nil }
     }
 
     private struct RowItem {
@@ -42,13 +55,41 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let session: ActiveSession?
         let authFailed: Bool
         let lastError: String?
+        // An open pairing window; its row has no choice or session.
+        var offer: PairingOffer? = nil
+        var pairing = false
+
+        var menuAction: ReceiverAction {
+            ReceiverAction(key: key, sender: session?.sender, command: session?.state.action, offer: offer)
+        }
+        var canAct: Bool {
+            if offer != nil { return !pairing }
+            return session == nil ? choice != nil : session?.state.action != nil
+        }
+        var linkLabel: String? { (session?.choice ?? choice)?.link.kind.label ?? offer?.link.kind.label }
+    }
+
+    private struct ReceiverAction {
+        let key: String
+        let sender: Sender?
+        let command: LobbyCommand?
+        var offer: PairingOffer? = nil
+
+        var title: String {
+            if let offer { return "Pair with \(offer.receiverName)…" }
+            switch command {
+            case .request?: return "Show here"
+            case .release?: return "Disconnect this display"
+            case .rememberName?, nil: return "Connect"
+            }
+        }
     }
 
     private let watcher = LinkWatcher()
     private let discovery = ReceiverDiscovery()
     private let peerStore = PeerStore.shared
     private var window: NSWindow!
-    private let status = NSTextField(wrappingLabelWithString: "Waiting for a Thunderbolt/USB4 link to LOCachy…")
+    private let status = NSTextField(wrappingLabelWithString: "Looking for LOCachy receivers on cable and network…")
     private let permissions = NSTextField(wrappingLabelWithString: "")
     private let tableView = NSTableView()
     private let connectButton = NSButton(title: "Connect", target: nil, action: nil)
@@ -58,18 +99,33 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let recording = NSButton(title: "Allow Screen Recording…", target: nil, action: nil)
     private let accessibility = NSButton(title: "Allow Accessibility…", target: nil, action: nil)
 
+    private var advertisements: [ResolvedReceiver] = []
+    private var storedPeers: [StoredPeer] = []
     private var choices: [ReceiverChoice] = []
+    private var pairingOffers: [PairingOffer] = []
+    // One pairing by code at a time; the last error per open window.
+    private var pairingClient: (key: String, client: CodePairingClient)?
+    private var pairingErrors: [String: String] = [:]
+    // A paired window's old advertisement lingers until the receiver re-advertises.
+    private var pairedOffers = Set<String>()
+    private var notice: (text: String, isError: Bool)?
+    private var noticeClear: DispatchWorkItem?
+    // Session key -> host ID for receivers that remembered this Mac over a live
+    // session-code cable connection. Cable first: their LAN offer waits for it to end.
+    private var rememberedOverCable: [String: String] = [:]
     private var sessions: [String: ActiveSession] = [:]
+    // The receiver closes this LAN slot after the matching cable authenticates.
+    // It is not a second candidate and cannot schedule a redial.
+    private var handoffLAN: [String: ActiveSession] = [:]
+    private var pendingCableHello: [String: () -> Void] = [:]
     private var rows: [RowItem] = []
     private var selectedKey: String?
-    private var lastAutoTriedCode: [String: String] = [:]
-    private var lastAutoTriedStored: [String: String] = [:]
+    private var lastAutoTried: [String: ReceiverChoice] = [:]
     private var authFailedKeys = Set<String>()
     private var authFailedCode: [String: String] = [:]
-    private var manualDisconnects = ManualDisconnectTracker()
-    private var manualDisconnectClearWork: DispatchWorkItem?
     private var knownDisplayLabels: [String: String] = [:]
     private var sessionErrors: [String: String] = [:]
+    private var lobbyRedials: [String: ReceiverSession.Redial] = [:]
     private var reconnectBackoff = ReconnectBackoff()
     private var retryWorkItems: [String: DispatchWorkItem] = [:]
     private var immediateRetryCause: [String: String] = [:]
@@ -92,15 +148,31 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var didResetTCC = false
     private var permissionTimer: Timer?
     private var signals: [DispatchSourceSignal] = []
+    private var peerChangeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // The notification carries no credential or trust decision. Read the
+        // validated store, including edits made by the CLI while we are running.
+        peerChangeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: PeerStore.changeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.reloadStoredPeers()
+        }
+        storedPeers = peerStore.all()
         buildWindow()
         buildStatusItem()
         watcher.onChange = { [weak self] snapshot in
             self?.handleLinkSnapshot(snapshot)
         }
-        discovery.onChange = { [weak self] choices in
-            self?.handleDiscoveryChange(choices)
+        discovery.onChange = { [weak self] advertisements in
+            guard let self else { return }
+            self.advertisements = advertisements
+            if !advertisements.isEmpty {
+                // Resolved advertisements prove Local Network access works again.
+                self.discoveryErrorIsPolicy = false
+                self.problem = nil
+            }
+            self.rematchAdvertisements()
         }
         discovery.onError = { [weak self] message, isPolicy in
             guard let self else { return }
@@ -140,25 +212,23 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 self.cancelAllRetries()
                 self.reconnectBackoff.resetAll()
                 self.immediateRetryCause.removeAll()
-                self.lastAutoTriedCode.removeAll()
-                self.lastAutoTriedStored.removeAll()
+                self.lastAutoTried.removeAll()
                 self.autoConnectEligible()
             }
             if state.ready, !self.userOpenedWindow, self.window.isVisible, self.problem == nil, self.authFailedKeys.isEmpty {
-                let anyNeedsPair = self.rows.contains { row in
-                    row.session == nil && row.choice != nil && row.choice!.pairedOnly && row.storedPeer == nil
-                }
-                if !anyNeedsPair {
-                    self.window.orderOut(nil)
-                    NSApplication.shared.setActivationPolicy(.accessory)
-                }
+                self.window.orderOut(nil)
+                NSApplication.shared.setActivationPolicy(.accessory)
             }
         }
     }
 
     private func handleLinkSnapshot(_ snapshot: LinkSnapshot) {
-        linkMessage = snapshot.message
-        let lostSessions = sessions.values.filter { snapshot.isLost($0.choice.link) }
+        linkMessage = snapshot.lanLinks.isEmpty ? snapshot.message : "Looking for paired LOCachy receivers on the network…"
+        let lostSessions = sessions.values.filter { session in
+            let link = session.choice.link
+            return link.kind == .cable && snapshot.complete && !snapshot.undetermined.contains(link.name)
+                && !snapshot.links.contains { $0.receiverLink == link }
+        }
         let losing = !lostSessions.isEmpty || lastLinks.contains(where: snapshot.isLost)
             || (snapshot.isCertain && !lastActivePorts.isSubset(of: snapshot.activePorts))
         if losing {
@@ -209,7 +279,6 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let addedPorts = snapshot.activePorts.subtracting(lastActivePorts)
         let addedConnections = snapshot.activeConnections.subtracting(lastActiveConnections)
         let linksChanged = effectiveLinks != lastLinks
-        let portsChanged = snapshot.isCertain && snapshot.activePorts != lastActivePorts
         lastLinks = effectiveLinks
         if snapshot.isCertain {
             lastActivePorts = snapshot.activePorts
@@ -232,134 +301,103 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         let topologyAdded = !addedPorts.isEmpty || !addedConnections.isEmpty
         if topologyAdded || (linksChanged && !effectiveLinks.isEmpty) {
-            // A cable or dock peer was plugged in or moved: clear backoff and latches
-            // for non-active peers so they connect immediately without disturbing
-            // sessions already streaming on another port.
-            for key in Array(retryWorkItems.keys) where sessions[key] == nil {
-                cancelRetry(for: key)
+            for choice in choices where choice.link.kind == .cable && sessions[choice.peerKey] == nil {
+                resetRetry(for: choice.peerKey)
             }
-            for key in Array(lastAutoTriedCode.keys) where sessions[key] == nil {
-                lastAutoTriedCode.removeValue(forKey: key)
-            }
-            for key in Array(lastAutoTriedStored.keys) where sessions[key] == nil {
-                lastAutoTriedStored.removeValue(forKey: key)
-            }
-            for key in Array(immediateRetryCause.keys) where sessions[key] == nil {
-                immediateRetryCause.removeValue(forKey: key)
-            }
-            if sessions.isEmpty {
-                reconnectBackoff.resetAll()
-            } else {
-                for choice in choices where sessions[choice.peerKey] == nil {
-                    reconnectBackoff.reset(for: choice.peerKey)
-                }
-            }
-        } else if snapshot.isCertain && portsChanged && effectiveLinks.isEmpty {
-            // Last Thunderbolt link is confirmed gone: forget per-peer latches and
-            // manual disconnects so the next replug auto-connects without a Connect press.
-            cancelAllRetries()
-            reconnectBackoff.resetAll()
-            immediateRetryCause.removeAll()
-            lastAutoTriedCode.removeAll()
-            lastAutoTriedStored.removeAll()
-            sessionErrors.removeAll()
-            manualDisconnectClearWork?.cancel()
-            manualDisconnectClearWork = nil
-            manualDisconnects.clearAll()
         }
-        // Discovery keeps running while sessions are active so additional LOCachy
-        // displays plugged into Thunderbolt/USB4 connect automatically. When an
-        // additional port or dock peer appears on an already-active bridge0,
-        // refresh DNSServiceBrowse without discarding already-resolved receivers.
-        if linksChanged {
-            discovery.update(effectiveLinks, forceRestart: !effectiveLinks.isEmpty)
-        } else if topologyAdded {
-            discovery.refresh(effectiveLinks)
-        } else {
-            discovery.update(effectiveLinks)
-        }
-        if topologyAdded {
-            autoConnectEligible()
-        }
+        // Keep resolved offers on unaffected interfaces, including LAN, while
+        // re-issuing browse for extra peers on an already active cable bridge.
+        discovery.update(effectiveLinks.map(\.receiverLink) + snapshot.lanLinks, refresh: topologyAdded || linksChanged)
         render()
     }
 
-    private func handleDiscoveryChange(_ choices: [ReceiverChoice]) {
-        self.choices = choices
-        if !choices.isEmpty {
-            // A resolved receiver proves Local Network access works (again).
-            discoveryErrorIsPolicy = false
-            problem = nil
-        }
+    private func rematchAdvertisements() {
+        let previous = Dictionary(uniqueKeysWithValues: choices.map { ($0.peerKey, $0) })
+        let matched = advertisements.compactMap { $0.choice(matching: storedPeers) }
+        let preferred = ReceiverRouting.preferred(matched)
+        let connected = preferred.filter { sessions[$0.peerKey] != nil }
+        let idle = preferred.lazy.filter { self.sessions[$0.peerKey] == nil }
+        choices = connected + Array(idle.prefix(max(0, 64 - connected.count)))
         let presentKeys = Set(choices.map { $0.peerKey })
 
-        // Reset transient retry state for receivers that have vanished from the cable
-        // so plugging them back in reconnects immediately without old backoff or errors.
-        for key in Array(lastAutoTriedCode.keys) where !presentKeys.contains(key) && sessions[key] == nil {
-            lastAutoTriedCode.removeValue(forKey: key)
+        // Pairing state lives as long as the window's advertisement does.
+        let openWindows = advertisements.compactMap { $0.pairingOffer(matching: storedPeers) }
+        let openKeys = Set(openWindows.map(\.key))
+        pairedOffers.formIntersection(openKeys)
+        pairingErrors = pairingErrors.filter { openKeys.contains($0.key) }
+        pairingOffers = openWindows.filter { !pairedOffers.contains($0.key) }
+
+        // Only transient backoff is per path; authentication refusals stay latched per receiver.
+        for choice in choices where previous[choice.peerKey]?.link.kind != choice.link.kind {
+            resetRetry(for: choice.peerKey)
         }
-        for key in Array(lastAutoTriedStored.keys) where !presentKeys.contains(key) && sessions[key] == nil {
-            lastAutoTriedStored.removeValue(forKey: key)
+        for key in Array(lastAutoTried.keys) where !presentKeys.contains(key) && sessions[key] == nil {
+            resetRetry(for: key)
         }
         for key in Array(sessionErrors.keys) where !presentKeys.contains(key) && sessions[key] == nil {
             sessionErrors.removeValue(forKey: key)
         }
+        for key in Array(lobbyRedials.keys) where !presentKeys.contains(key) && sessions[key] == nil {
+            lobbyRedials.removeValue(forKey: key)
+        }
         for key in Array(retryWorkItems.keys) where !presentKeys.contains(key) && sessions[key] == nil {
-            retryWorkItems.removeValue(forKey: key)?.cancel()
-            reconnectBackoff.reset(for: key)
-            immediateRetryCause.removeValue(forKey: key)
+            resetRetry(for: key)
         }
 
-        // If a receiver's ephemeral code changed (for example after reboot or replug
-        // on bridge0), clear stale code-rejection state.
-        for choice in choices {
-            let key = choice.peerKey
-            if let failedCode = authFailedCode[key], choice.code != failedCode {
+        // Session codes and their instances are ephemeral. Keep the rejection
+        // only while the same code is still advertised or that session is ending.
+        for (key, failedCode) in authFailedCode where sessions[key] == nil {
+            if !choices.contains(where: { $0.peerKey == key && $0.credential.code == failedCode }) {
                 authFailedCode.removeValue(forKey: key)
                 authFailedKeys.remove(key)
             }
         }
-        // Replace a session that no current advertisement for its receiver covers:
-        // a one-time code the receiver stopped advertising, or, while still
-        // connecting, an endpoint it no longer advertises. An active session has
-        // proven its endpoint, so a second address or link for the same receiver
-        // never restarts it; a dead link ends it through the transport or LinkWatcher.
-        for (key, active) in sessions {
-            let advertised = choices.filter { $0.peerKey == key }
-            let connecting = active.state == .connecting
-            let covered = advertised.contains { choice in
-                (active.usingStoredCredential || choice.code == nil || choice.code == active.choice.code)
-                    && (!connecting || (choice.address == active.choice.address
-                        && choice.port == active.choice.port && choice.link == active.choice.link))
-            }
-            if !advertised.isEmpty && !covered {
-                active.sender.stop("Receiver advertisement updated")
+        // Do not finish a pending dial with stale credentials or a replaced
+        // endpoint. An established session survives link advertisements moving,
+        // but a new session code under the same instance supersedes the old code.
+        for (key, session) in sessions {
+            let choice = session.choice
+            let offered = matched.filter { $0.peerKey == key && $0.link.kind == choice.link.kind }
+            if session.state == .connecting {
+                let stillAdvertised = !offered.isEmpty || advertisements.contains {
+                    $0.name == choice.name && $0.link == choice.link
+                }
+                if stillAdvertised && !offered.contains(choice) {
+                    session.sender.stop("Receiver advertisement updated")
+                }
+            } else if !session.usingStoredCredential, !offered.isEmpty,
+                      !offered.contains(where: { $0.credential == choice.credential }) {
+                session.sender.stop("Receiver advertisement updated")
             }
         }
 
+        for choice in choices where choice.link.kind == .cable && previous[choice.peerKey] != choice {
+            upgradeToCable(choice)
+        }
         rebuildRows()
-        reconcileManualDisconnects()
         autoConnectEligible()
     }
 
-    private func reconcileManualDisconnects() {
-        manualDisconnectClearWork?.cancel()
-        manualDisconnectClearWork = nil
-        guard !manualDisconnects.isEmpty else { return }
-        let presentKeys = Set(choices.map { $0.peerKey }).union(sessions.keys)
-        let hadEntries = !manualDisconnects.isEmpty
-        let nextDelay = manualDisconnects.reconcile(presentKeys: presentKeys, now: ProcessInfo.processInfo.systemUptime)
-        if let nextDelay {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.terminating else { return }
-                self.reconcileManualDisconnects()
-                self.rebuildRows()
-                self.autoConnectEligible()
-            }
-            manualDisconnectClearWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + max(0.2, nextDelay) + 0.05, execute: work)
-        } else if hadEntries {
-            rebuildRows()
+    private func upgradeToCable(_ choice: ReceiverChoice) {
+        let key = choice.peerKey
+        guard !terminating, !authFailedKeys.contains(key), handoffLAN[key] == nil,
+              let lan = sessions[key], ReceiverRouting.canDial(choice, beside: lan.choice) else { return }
+        switch lan.state {
+        case .connecting:
+            // Do not race two handshakes. Normal teardown redials the preferred cable.
+            lan.sender.stop("Receiver advertisement updated")
+            return
+        case .releasing: return // The receiver still needs to see the release.
+        case .held, .starting, .active: break
+        }
+        // Leave LAN open for the receiver's replaced frame or held-slot EOF.
+        // Keep it out of the primary slot so the existing dial guards still apply.
+        handoffLAN[key] = lan
+        sessions.removeValue(forKey: key)
+        startSession(for: choice)
+        if sessions[key] == nil {
+            // Keep the existing LAN slot if opening the cable fails locally.
+            sessions[key] = handoffLAN.removeValue(forKey: key)
         }
     }
 
@@ -386,10 +424,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
-        let activeCount = sessions.values.filter {
-            if case .active = $0.state { return true }
-            return false
-        }.count
+        let activeCount = sessions.values.filter { $0.state.isActive }.count
         let symbolName = activeCount >= 2 ? "display.2" : "display"
         if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "LOCachy Extended Display") {
             image.isTemplate = true
@@ -399,27 +434,30 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             button.image = nil
             button.title = activeCount > 0 ? "LOCachy (\(activeCount))" : "LOCachy"
         }
-        if activeCount > 0 {
+        if let notice {
+            button.toolTip = "LOCachy Extended Display — \(notice.text)"
+        } else if activeCount > 0 {
             let noun = activeCount == 1 ? "display" : "displays"
             button.toolTip = "LOCachy Extended Display — \(activeCount) \(noun) connected"
+        } else if let lobby = firstLobbyStatus {
+            button.toolTip = lobby
         } else if !sessions.isEmpty {
             button.toolTip = "LOCachy Extended Display — Connecting…"
         } else if !choices.isEmpty {
             button.toolTip = "LOCachy Extended Display — \(choices.count) receiver\(choices.count == 1 ? "" : "s") available"
         } else {
-            button.toolTip = "LOCachy Extended Display — Waiting for Thunderbolt link"
+            button.toolTip = "LOCachy Extended Display — Looking for receivers on cable and network"
         }
     }
 
     private func displayName(for row: RowItem) -> String {
+        if let offer = row.offer { return "\(offer.receiverName) (not verified)" }
         let activeLabel: String?
-        if case .active(let label)? = row.session?.state {
-            activeLabel = label
-        } else {
-            activeLabel = nil
+        switch row.session?.state {
+        case .active(let label)?, .starting(let label)?: activeLabel = label
+        default: activeLabel = nil
         }
         let remembered = knownDisplayLabels[row.key]
-            ?? row.choice.flatMap { knownDisplayLabels[$0.address] }
         return ReceiverDisplayName.preferred(
             activeLabel: activeLabel,
             rememberedLabel: remembered,
@@ -433,69 +471,50 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         guard menu === statusMenu else { return }
         menu.removeAllItems()
 
-        let activeCount = sessions.values.filter {
-            if case .active = $0.state { return true }
-            return false
-        }.count
+        let activeCount = sessions.values.filter { $0.state.isActive }.count
         let headerTitle: String
         if let problem {
             headerTitle = problem
+        } else if let notice {
+            headerTitle = notice.text
         } else if activeCount > 0 {
             let noun = activeCount == 1 ? "display" : "displays"
             headerTitle = "\(activeCount) \(noun) connected"
+        } else if rows.contains(where: { lobbyStatus($0) != nil }) {
+            headerTitle = "LOCachy Extended Display"
         } else if !sessions.isEmpty {
             headerTitle = "Connecting…"
         } else if !choices.isEmpty {
-            headerTitle = "\(choices.count) receiver\(choices.count == 1 ? "" : "s") on Thunderbolt"
+            headerTitle = "\(choices.count) receiver\(choices.count == 1 ? "" : "s") available"
         } else {
-            headerTitle = "Waiting for Thunderbolt link…"
+            headerTitle = "Looking for receivers on cable and network…"
         }
         let header = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
         header.isEnabled = false
         menu.addItem(header)
         menu.addItem(NSMenuItem.separator())
 
-        let activeRows = rows.filter { $0.session != nil }
-        for row in activeRows {
+        let onlineRows = rows.filter { $0.session != nil || $0.choice != nil || $0.offer != nil }
+        for row in onlineRows {
             let name = displayName(for: row)
-            let item = NSMenuItem(title: "Disconnect \(name)", action: #selector(menuDisconnectPressed(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = row.key
-            if let ejectIcon = NSImage(systemSymbolName: "eject", accessibilityDescription: "Disconnect") {
-                ejectIcon.isTemplate = true
-                item.image = ejectIcon
-            }
+            let item = NSMenuItem(title: "\(name): \(rowStatusText(row))", action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: name)
+            let action = NSMenuItem(title: row.menuAction.title, action: #selector(menuReceiverAction(_:)), keyEquivalent: "")
+            action.target = self
+            action.representedObject = row.menuAction
+            submenu.autoenablesItems = false
+            action.isEnabled = row.canAct
+            submenu.addItem(action)
+            item.submenu = submenu
             menu.addItem(item)
         }
-        if activeRows.count >= 2 {
+        if sessions.values.filter({ $0.state.action == .release }).count >= 2 {
             let allItem = NSMenuItem(title: "Disconnect All Displays", action: #selector(menuDisconnectAllPressed), keyEquivalent: "")
             allItem.target = self
-            if let ejectIcon = NSImage(systemSymbolName: "eject.fill", accessibilityDescription: "Disconnect All") {
-                ejectIcon.isTemplate = true
-                allItem.image = ejectIcon
-            }
             menu.addItem(allItem)
         }
 
-        let idleChoices = rows.filter { $0.session == nil && $0.choice != nil }
-        if !activeRows.isEmpty && !idleChoices.isEmpty {
-            menu.addItem(NSMenuItem.separator())
-        }
-        for row in idleChoices {
-            guard let choice = row.choice else { continue }
-            let needsPair = choice.pairedOnly && row.storedPeer == nil
-            let name = displayName(for: row)
-            let title = needsPair ? "Pair \(name)…" : "Connect \(name)"
-            let action = needsPair ? #selector(pairPressed) : #selector(menuConnectPressed(_:))
-            let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
-            item.target = self
-            item.representedObject = row.key
-            menu.addItem(item)
-        }
-
-        if !activeRows.isEmpty || !idleChoices.isEmpty {
-            menu.addItem(NSMenuItem.separator())
-        }
+        if !onlineRows.isEmpty { menu.addItem(NSMenuItem.separator()) }
 
         let showItem = NSMenuItem(title: "Show Window…", action: #selector(menuShowWindowPressed), keyEquivalent: "")
         showItem.target = self
@@ -524,7 +543,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
         let title = NSTextField(labelWithString: "LOCachy Extended Display")
         title.font = .boldSystemFont(ofSize: 19)
-        let note = NSTextField(wrappingLabelWithString: "Automatically connects to one or more LOCachy receivers over Thunderbolt/USB4 cables, hubs, docks, or daisy chains. Paired receivers reconnect automatically without a code.")
+        let note = NSTextField(wrappingLabelWithString: "Connects to LOCachy receivers over Thunderbolt/USB4 or, for paired receivers, on the local network. A cable takes priority over the network for the same receiver.")
         note.textColor = .secondaryLabelColor
 
         let nameColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("receiver"))
@@ -618,14 +637,18 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     func applicationShouldTerminate(_ application: NSApplication) -> NSApplication.TerminateReply {
+        if let observer = peerChangeObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+            peerChangeObserver = nil
+        }
         permissionTimer?.invalidate()
         permissionTimer = nil
         linkLossConfirmWork?.cancel()
         linkLossConfirmWork = nil
-        manualDisconnectClearWork?.cancel()
-        manualDisconnectClearWork = nil
+        pairingClient?.client.cancel()
+        pairingClient = nil
         cancelAllRetries()
-        if sessions.isEmpty {
+        if sessions.isEmpty && handoffLAN.isEmpty {
             discovery.stop()
             watcher.stop()
             InputCoordinator.shared.shutdown()
@@ -633,6 +656,9 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         terminating = true
         for session in sessions.values {
+            session.sender.stop()
+        }
+        for session in handoffLAN.values {
             session.sender.stop()
         }
         // Safety timeout: reply even if a session never reports its end.
@@ -669,12 +695,9 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         if id.rawValue == "receiver" {
             let name = displayName(for: item)
-            if item.choice == nil && item.session == nil {
-                cell.stringValue = "\(name) (offline)"
-            } else {
-                cell.stringValue = name
-            }
-            cell.textColor = item.choice == nil && item.session == nil ? .secondaryLabelColor : .labelColor
+            let offline = item.choice == nil && item.session == nil && item.offer == nil
+            cell.stringValue = offline ? "\(name) (offline)" : name
+            cell.textColor = offline ? .secondaryLabelColor : .labelColor
         } else {
             cell.stringValue = rowStatusText(item)
             if item.authFailed || item.lastError != nil {
@@ -694,47 +717,66 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         render()
     }
 
+    private func lobbyStatus(_ row: RowItem) -> String? {
+        switch row.session?.state {
+        case .held(let showing)?: return showing.isEmpty ? "waiting to be chosen" : "showing \(showing)"
+        case .connecting?, nil:
+            guard !row.authFailed, row.lastError == nil else { return nil }
+            return lobbyRedials[row.key]?.detail
+        default: return nil
+        }
+    }
+
+    private var firstLobbyStatus: String? {
+        for row in rows {
+            if let lobby = lobbyStatus(row) { return "\(displayName(for: row)): \(lobby)" }
+        }
+        return nil
+    }
+
     private func rowStatusText(_ item: RowItem) -> String {
+        let text = sessionStatusText(item)
+        return item.linkLabel.map { "\($0) — \(text)" } ?? text
+    }
+
+    private func sessionStatusText(_ item: RowItem) -> String {
+        if let offer = item.offer {
+            if item.pairing { return "Pairing… confirm this Mac on \(offer.receiverName)" }
+            return item.lastError ?? "Open for pairing"
+        }
+        if let lobby = lobbyStatus(item) { return lobby }
         if let session = item.session {
             switch session.state {
             case .connecting:
                 return session.usingStoredCredential ? "Connecting (paired)…" : "Connecting…"
+            case .held: return "Waiting to be chosen"
+            case .starting: return "Starting display…"
+            case .releasing: return "Disconnecting…"
             case .active(let label):
                 return session.usingStoredCredential ? "Active — \(label) (paired)" : "Active — \(label)"
             }
         }
-        if item.authFailed {
-            return "Authentication rejected — Re-pair required"
-        }
-        if let err = item.lastError {
-            return err
-        }
-        if let choice = item.choice {
-            if choice.pairedOnly && item.storedPeer == nil {
-                return "Pairing required — click Pair…"
-            }
-            if manualDisconnects.contains(item.key) {
-                return "Disconnected — click Connect"
-            }
+        if let error = item.lastError { return error }
+        if item.authFailed { return "Authentication refused — check both versions or re-pair" }
+        if item.choice != nil {
             if item.storedPeer != nil {
-                return "Paired — ready"
+                return "Paired — discovered"
             }
-            return "Discovered — ready"
+            return "Discovered"
         }
         return "Paired (not connected)"
     }
 
     private func rebuildRows() {
         var byKey: [String: RowItem] = [:]
-        let storedPeers = Dictionary(peerStore.all().map { ($0.hostID, $0) }, uniquingKeysWith: { first, _ in first })
+        let pairedRows = Dictionary(uniqueKeysWithValues: storedPeers.map { (ReceiverChoice.pairedKey($0.hostID), $0) })
 
         // Active sessions first
         for (key, session) in sessions {
-            let peer = session.choice.hostID.flatMap { storedPeers[$0] } ?? storedPeers[key]
             byKey[key] = RowItem(
                 key: key,
                 choice: choices.first(where: { $0.peerKey == key }) ?? session.choice,
-                storedPeer: peer,
+                storedPeer: pairedRows[key],
                 session: session,
                 authFailed: false,
                 lastError: nil
@@ -744,31 +786,43 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         for choice in choices {
             let key = choice.peerKey
             guard byKey[key] == nil else { continue }
-            let peer = choice.hostID.flatMap { storedPeers[$0] }
             byKey[key] = RowItem(
                 key: key,
                 choice: choice,
-                storedPeer: peer,
+                storedPeer: choice.credential.peer,
                 session: nil,
                 authFailed: authFailedKeys.contains(key),
                 lastError: sessionErrors[key]
             )
         }
         // Offline stored peers so user can inspect or forget them
-        for (hostID, peer) in storedPeers where byKey[hostID] == nil {
-            byKey[hostID] = RowItem(
-                key: hostID,
+        for (key, peer) in pairedRows where byKey[key] == nil {
+            byKey[key] = RowItem(
+                key: key,
                 choice: nil,
                 storedPeer: peer,
                 session: nil,
-                authFailed: authFailedKeys.contains(hostID),
+                authFailed: authFailedKeys.contains(key),
                 lastError: nil
+            )
+        }
+        // Open pairing windows of receivers that hold no credential of ours
+        for offer in pairingOffers where byKey[offer.key] == nil {
+            byKey[offer.key] = RowItem(
+                key: offer.key,
+                choice: nil,
+                storedPeer: nil,
+                session: nil,
+                authFailed: false,
+                lastError: pairingErrors[offer.key],
+                offer: offer,
+                pairing: pairingClient?.key == offer.key
             )
         }
 
         rows = byKey.values.sorted { lhs, rhs in
-            let lRank = lhs.session != nil ? 0 : (lhs.choice != nil ? 1 : 2)
-            let rRank = rhs.session != nil ? 0 : (rhs.choice != nil ? 1 : 2)
+            let lRank = lhs.session != nil ? 0 : (lhs.choice != nil || lhs.offer != nil ? 1 : 2)
+            let rRank = rhs.session != nil ? 0 : (rhs.choice != nil || rhs.offer != nil ? 1 : 2)
             if lRank != rRank { return lRank < rRank }
             let lName = displayName(for: lhs)
             let rName = displayName(for: rhs)
@@ -802,58 +856,54 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func render() {
         guard window != nil else { return }
-        let activeCount = sessions.values.filter {
-            if case .active = $0.state { return true }
-            return false
+        let activeCount = sessions.values.filter { $0.state.isActive }.count
+        let connectingCount = sessions.values.filter {
+            switch $0.state {
+            case .connecting, .starting: return true
+            default: return false
+            }
         }.count
-        let connectingCount = sessions.count - activeCount
 
         if let problem {
             status.stringValue = problem
             status.textColor = .systemRed
+        } else if let notice {
+            status.stringValue = notice.text
+            status.textColor = notice.isError ? .systemRed : .labelColor
         } else if !authFailedKeys.isEmpty {
-            status.stringValue = "A paired receiver rejected its stored credential. Select it and click Pair… to re-pair."
+            status.stringValue = authFailedKeys.contains(where: { authFailedCode[$0] == nil })
+                ? "A paired receiver refused the connection. Check that both ends are up to date, or click Pair… to re-pair."
+                : "A receiver refused its cable session. Check that both ends are up to date and try again."
             status.textColor = .systemRed
         } else if activeCount > 0 {
             let noun = activeCount == 1 ? "display" : "displays"
             let extra = connectingCount > 0 ? " (\(connectingCount) connecting…)" : ""
             status.stringValue = "\(activeCount) \(noun) connected\(extra). Arrangement and scaling are in System Settings → Displays."
             status.textColor = .labelColor
+        } else if let lobby = firstLobbyStatus {
+            status.stringValue = lobby
+            status.textColor = .labelColor
+        } else if let offer = pairingOffers.first(where: { $0.key == pairingClient?.key }) {
+            status.stringValue = "Pairing with \(offer.receiverName)… confirm this Mac on the receiver."
+            status.textColor = .labelColor
         } else if connectingCount > 0 {
             status.stringValue = "Connecting to \(connectingCount) LOCachy receiver\(connectingCount == 1 ? "" : "s")…"
             status.textColor = .labelColor
+        } else if choices.isEmpty, let offer = pairingOffers.first {
+            status.stringValue = "\(offer.receiverName) (not verified) is open for pairing. Select it and click Pair with \(offer.receiverName)…"
+            status.textColor = .labelColor
         } else if choices.isEmpty {
-            status.stringValue = linkMessage.isEmpty ? "Waiting for a Thunderbolt/USB4 link to LOCachy…" : linkMessage
+            status.stringValue = linkMessage.isEmpty ? "Looking for LOCachy receivers on cable and network…" : linkMessage
             status.textColor = .labelColor
         } else {
-            let needsPairCount = choices.filter { choice in
-                choice.pairedOnly && (choice.hostID.flatMap { peerStore.lookup(hostID: $0) } == nil)
-            }.count
-            if needsPairCount == choices.count {
-                status.stringValue = "Paired-only receiver found. Click Pair… and paste the token from LOCachy."
-            } else {
-                status.stringValue = "\(choices.count) receiver\(choices.count == 1 ? "" : "s") found on Thunderbolt."
-            }
+            status.stringValue = "\(choices.count) receiver\(choices.count == 1 ? "" : "s") found."
             status.textColor = .labelColor
         }
 
         let selectedRow = selectedKey.flatMap { key in rows.first(where: { $0.key == key }) }
         if let row = selectedRow {
-            if row.session != nil {
-                connectButton.title = "Disconnect"
-                connectButton.isEnabled = true
-            } else if let choice = row.choice {
-                if choice.pairedOnly && row.storedPeer == nil {
-                    connectButton.title = "Connect"
-                    connectButton.isEnabled = false
-                } else {
-                    connectButton.title = "Connect"
-                    connectButton.isEnabled = true
-                }
-            } else {
-                connectButton.title = "Connect"
-                connectButton.isEnabled = false
-            }
+            connectButton.title = row.menuAction.title
+            connectButton.isEnabled = row.canAct
             forgetButton.isEnabled = row.storedPeer != nil
         } else {
             connectButton.title = "Connect"
@@ -871,6 +921,13 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         retryWorkItems.removeValue(forKey: key)?.cancel()
     }
 
+    private func resetRetry(for key: String) {
+        cancelRetry(for: key)
+        reconnectBackoff.reset(for: key)
+        immediateRetryCause.removeValue(forKey: key)
+        lastAutoTried.removeValue(forKey: key)
+    }
+
     private func cancelAllRetries() {
         for item in retryWorkItems.values { item.cancel() }
         retryWorkItems.removeAll()
@@ -881,11 +938,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.terminating else { return }
             self.retryWorkItems.removeValue(forKey: key)
-            guard self.sessions[key] == nil,
-                  !self.authFailedKeys.contains(key),
-                  !self.manualDisconnects.contains(key) else { return }
-            self.lastAutoTriedCode.removeValue(forKey: key)
-            self.lastAutoTriedStored.removeValue(forKey: key)
+            guard self.sessions[key] == nil, !self.authFailedKeys.contains(key) else { return }
+            self.lastAutoTried.removeValue(forKey: key)
             self.autoConnectEligible()
         }
         retryWorkItems[key] = work
@@ -898,141 +952,113 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         for choice in choices {
             let key = choice.peerKey
             guard sessions[key] == nil,
-                  !authFailedKeys.contains(key),
-                  !manualDisconnects.contains(key) else { continue }
+                  !sessions.values.contains(where: { $0.choice.id == choice.id }),
+                  !authFailedKeys.contains(key) else { continue }
+            if choice.link.kind == .lan, let hostID = choice.credential.peer?.hostID,
+               rememberedOverCable.contains(where: { $0.value == hostID && sessions[$0.key] != nil }) { continue }
             if !reconnectBackoff.canAttempt(key, now: now) {
                 if retryWorkItems[key] == nil {
                     scheduleRetry(for: key, delay: reconnectBackoff.remainingDelay(for: key, now: now))
                 }
                 continue
             }
-            if let hostID = choice.hostID, let stored = peerStore.lookup(hostID: hostID) {
-                let attemptSig = "\(choice.id)|\(choice.address):\(choice.port)|\(stored.identity)|\(stored.pskBase32)"
-                guard lastAutoTriedStored[key] != attemptSig else { continue }
-                lastAutoTriedStored[key] = attemptSig
-                startSession(for: choice, storedPeer: stored, rememberOnActive: false)
-            } else if let code = choice.code {
-                let attemptSig = "\(choice.id)|\(choice.address):\(choice.port)|\(code)"
-                guard lastAutoTriedCode[key] != attemptSig else { continue }
-                lastAutoTriedCode[key] = attemptSig
-                startSession(for: choice, storedPeer: nil, rememberOnActive: false)
-            } else if choice.pairedOnly {
-                // Paired-only receiver without stored credentials: show window so user can pair.
-                if !window.isVisible && sessions.isEmpty {
-                    showSetupWindow()
-                }
-            }
+            guard lastAutoTried[key] != choice else { continue }
+            lastAutoTried[key] = choice
+            startSession(for: choice)
         }
     }
 
-    private func startSession(for choice: ReceiverChoice, storedPeer: StoredPeer?, rememberOnActive: Bool) {
+    private func startSession(for choice: ReceiverChoice) {
         let key = choice.peerKey
-        guard sessions[key] == nil else { return }
+        guard sessions[key] == nil, !sessions.values.contains(where: { $0.choice.id == choice.id }) else { return }
+        // A parked LAN slot is only allowed during its matching cable upgrade.
+        guard ReceiverRouting.canDial(choice, beside: handoffLAN[key]?.choice),
+              !handoffLAN.values.contains(where: { $0.choice.id == choice.id }) else { return }
         cancelRetry(for: key)
         if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
         do {
             // Sender.init() enforces LinkInterfaces.require immediately before dialing.
-            let identity: String
-            let codeText: String
-            let usingStored: Bool
-            if let storedPeer {
-                identity = storedPeer.identity
-                codeText = storedPeer.pskBase32
-                usingStored = true
-            } else if let advertisedCode = choice.code {
-                identity = Wire.identity
-                codeText = advertisedCode
-                usingStored = false
-            } else {
-                throw SenderError("This receiver requires pairing first. Click Pair… and paste its pairing token.")
-            }
-
-            var secretKey = try PeerStore.decodePSK(codeText)
-            defer { secretKey.resetBytes(in: 0..<secretKey.count) }
-            let endpoint = try CableEndpoint(host: choice.address, port: choice.port, interface: choice.link.name)
+            let endpoint = try ReceiverEndpoint(host: choice.address, port: choice.port,
+                                                interface: choice.link.name, kind: choice.link.kind)
             guard endpoint.interfaceIndex == choice.link.index else {
-                throw SenderError("The Thunderbolt interface changed.")
+                throw SenderError("The \(choice.link.kind.label) interface changed.")
             }
-            let sender = try Sender(
-                endpoint: endpoint,
-                key: secretKey,
-                identity: identity,
-                discoveredHostID: choice.hostID,
-                inputCoordinator: .shared
-            )
-            secretKey.resetBytes(in: 0..<secretKey.count)
-
-            // A receiver-issued credential is stored only when the person asked to
-            // remember this receiver (Pair… / Remember Selected). It is then kept
-            // pending until the session is active, which is the point where the
-            // hello has been accepted over the TLS-authenticated channel.
-            sender.onPairGrant = { [weak self, weak sender] grantHostID, _, grantIdentity, grantCode in
-                guard let self, let sender, var active = self.sessions[key],
-                      active.sender === sender, active.rememberOnActive,
-                      active.choice.hostID == grantHostID else { return }
-                active.pendingIdentity = grantIdentity
-                active.pendingCode = grantCode
-                self.sessions[key] = active
+            let sender: Sender
+            switch choice.credential {
+            case .paired(let peer):
+                sender = try Sender(endpoint: endpoint, peer: peer)
+            case .session(let code):
+                var key = try PeerStore.decodePSK(code)
+                defer { key.resetBytes(in: 0..<key.count) }
+                sender = try Sender(endpoint: endpoint, key: key)
             }
 
-            sender.onActive = { [weak self, weak sender] panel in
-                guard let self, let sender, var active = self.sessions[key],
-                      active.sender === sender else { return }
-                active.state = .active(panel.displayLabel)
-                self.knownDisplayLabels[key] = panel.displayLabel
-                self.knownDisplayLabels[active.choice.address] = panel.displayLabel
-                if active.rememberOnActive,
-                   let hostID = panel.hostID ?? active.choice.hostID,
-                   let saveIdentity = active.pendingIdentity,
-                   let saveCode = active.pendingCode {
-                    let stamp = ISO8601DateFormatter().string(from: Date())
-                    let peer = StoredPeer(
-                        hostID: hostID,
-                        displayName: panel.displayLabel,
-                        identity: saveIdentity,
-                        pskBase32: saveCode,
-                        createdAt: stamp,
-                        lastUsedAt: stamp
-                    )
-                    try? self.peerStore.save(peer)
-                    active.rememberOnActive = false
-                    active.pendingIdentity = nil
-                    active.pendingCode = nil
-                } else if active.usingStoredCredential, let hostID = panel.hostID ?? active.choice.hostID {
-                    self.peerStore.touchLastUsed(hostID: hostID, displayName: panel.displayLabel)
+            sender.onHeld = { [weak self, weak sender] showing in
+                if let self, let sender, self.handoffLAN[key]?.sender === sender {
+                    self.handoffLAN[key]?.state = .held(showing)
                 }
-                self.sessions[key] = active
-                self.reconnectBackoff.reset(for: key)
-                self.immediateRetryCause.removeValue(forKey: key)
-                self.sessionErrors.removeValue(forKey: key)
-                self.authFailedKeys.remove(key)
-                self.authFailedCode.removeValue(forKey: key)
-                self.discoveryErrorIsPolicy = false
-                self.problem = nil
+                guard let self, let sender, self.sessions[key]?.sender === sender else { return }
+                self.sessions[key]?.state = .held(showing)
+                self.established(key)
+                self.rebuildRows()
+            }
+            if choice.link.kind == .cable && handoffLAN[key] != nil {
+                sender.deliverHello = { [weak self, weak sender] deliver in
+                    guard let self, let sender, !self.terminating, self.sessions[key]?.sender === sender else { return }
+                    if self.handoffLAN[key] != nil {
+                        // The receiver may send cable hello before the LAN replaced
+                        // frame arrives. Only the old sender's onEnd opens this gate.
+                        self.pendingCableHello[key] = deliver
+                    } else {
+                        deliver()
+                    }
+                }
+            }
+            sender.onStarting = { [weak self, weak sender] panel in
+                if let self, let sender, self.handoffLAN[key]?.sender === sender {
+                    self.handoffLAN[key]?.state = .starting(panel.displayLabel)
+                }
+                guard let self, let sender, self.sessions[key]?.sender === sender else { return }
+                self.sessions[key]?.state = .starting(panel.displayLabel)
+                self.knownDisplayLabels[key] = panel.displayLabel
+                self.established(key)
+                self.rebuildRows()
+            }
+            sender.onActive = { [weak self, weak sender] panel in
+                if let self, let sender, let lan = self.handoffLAN[key], lan.sender === sender, case .starting = lan.state {
+                    self.handoffLAN[key]?.state = .active(panel.displayLabel)
+                }
+                guard let self, let sender, let active = self.sessions[key],
+                      active.sender === sender, case .starting = active.state else { return }
+                self.sessions[key]?.state = .active(panel.displayLabel)
+                if let peer = active.choice.credential.peer {
+                    self.peerStore.touchLastUsed(hostID: peer.hostID, displayName: panel.displayLabel)
+                }
                 self.rebuildRows()
                 if !self.userOpenedWindow && self.authFailedKeys.isEmpty && PermissionState.current().ready {
                     self.window.orderOut(nil)
                     NSApplication.shared.setActivationPolicy(.accessory)
                 }
             }
-
-            sender.onEnd = { [weak self, weak sender] reason, _, authFailed in
+            sender.onReleasing = { [weak self, weak sender] in
+                if let self, let sender, self.handoffLAN[key]?.sender === sender {
+                    self.handoffLAN[key]?.state = .releasing
+                }
+                guard let self, let sender, self.sessions[key]?.sender === sender else { return }
+                self.sessions[key]?.state = .releasing
+                self.rebuildRows()
+            }
+            sender.onRemembered = { [weak self] result in
+                guard let self else { return }
+                if choice.link.kind == .cable { self.rememberedOverCable[key] = result.hostID }
+                self.store(result, notice: "Remembered by \(result.name)")
+            }
+            sender.onEnd = { [weak self, weak sender] reason, _, authFailed, redial in
                 guard let self, let sender else { return }
-                self.ended(for: key, sender: sender, reason: reason, authFailed: authFailed)
+                self.ended(for: key, sender: sender, reason: reason, authFailed: authFailed, redial: redial)
             }
 
-            sessions[key] = ActiveSession(
-                key: key,
-                sender: sender,
-                choice: choice,
-                state: .connecting,
-                usingStoredCredential: usingStored,
-                rememberOnActive: rememberOnActive,
-                // Never persist an ephemeral one-shot attempt code (Wire.identity);
-                // only a receiver-issued persistent pairGrant or imported token is stored.
-                pendingIdentity: nil,
-                pendingCode: nil
-            )
+            sessions[key] = ActiveSession(sender: sender, choice: choice, state: .connecting)
             sessionErrors.removeValue(forKey: key)
             if !discoveryErrorIsPolicy { problem = nil }
             rebuildRows()
@@ -1042,14 +1068,27 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             SenderLog.info("Session start failed for \(key): \(detail)")
             sessionErrors[key] = detail
             rebuildRows()
-            // Never leave lastAutoTried* latched when startSession throws before
+            // Never leave lastAutoTried latched when startSession throws before
             // inserting sessions[key]: schedule a backed-off retry and refresh link state.
-            if !terminating && !authFailedKeys.contains(key) && !manualDisconnects.contains(key) {
+            if !terminating && !authFailedKeys.contains(key) {
                 let delay = reconnectBackoff.recordFailure(for: key, now: ProcessInfo.processInfo.systemUptime)
                 scheduleRetry(for: key, delay: delay)
                 watcher.refresh()
             }
         }
+    }
+
+    private func established(_ key: String) {
+        // A surviving LAN slot's held update cannot clear a cable auth refusal.
+        guard !authFailedKeys.contains(key) else { return }
+        lobbyRedials.removeValue(forKey: key)
+        reconnectBackoff.reset(for: key)
+        immediateRetryCause.removeValue(forKey: key)
+        sessionErrors.removeValue(forKey: key)
+        authFailedKeys.remove(key)
+        authFailedCode.removeValue(forKey: key)
+        discoveryErrorIsPolicy = false
+        problem = nil
     }
 
     private func resetStaleScreenCaptureTCC() {
@@ -1062,12 +1101,34 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         proc.waitUntilExit()
     }
 
-    private func ended(for key: String, sender: Sender, reason: String, authFailed: Bool) {
+    private func ended(for key: String, sender: Sender, reason: String, authFailed: Bool, redial: ReceiverSession.Redial?) {
+        if handoffLAN[key]?.sender === sender {
+            handoffLAN.removeValue(forKey: key)
+            let deliver = pendingCableHello.removeValue(forKey: key)
+            // Receiver retired its old slot. Do not redial it or publish the
+            // same Mac as a replacement host. onEnd follows capture teardown.
+            if !terminating {
+                deliver?()
+            } else if sessions.isEmpty && handoffLAN.isEmpty {
+                discovery.stop()
+                watcher.stop()
+                replyToTerminate()
+            }
+            return
+        }
         guard let current = sessions[key], current.sender === sender else { return }
-        let removed = sessions.removeValue(forKey: key)
+        sessions.removeValue(forKey: key)
+        pendingCableHello.removeValue(forKey: key)
+        rememberedOverCable.removeValue(forKey: key)
+        // If cable died before the receiver retired LAN, leave the existing
+        // LAN slot as primary. This does not open another network connection.
+        if !terminating, let lan = handoffLAN.removeValue(forKey: key) {
+            sessions[key] = lan
+            SenderLog.info("Cable handoff ended for \(key): \(reason). Keeping the existing network connection until it closes.")
+        }
         if terminating {
             cancelAllRetries()
-            if sessions.isEmpty {
+            if sessions.isEmpty && handoffLAN.isEmpty {
                 discovery.stop()
                 watcher.stop()
                 replyToTerminate()
@@ -1075,13 +1136,20 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             return
         }
 
-        let wasActive: Bool
-        if case .some(.active) = removed?.state {
-            wasActive = true
-        } else {
-            wasActive = false
+        if let redial {
+            // The receiver, not a local disconnect latch, decides when this
+            // sender is next shown. Keep the notice through the new dial.
+            if choices.contains(where: { $0.peerKey == key }) { lobbyRedials[key] = redial }
+            sessionErrors.removeValue(forKey: key)
+            cancelRetry(for: key)
+            reconnectBackoff.reset(for: key)
+            immediateRetryCause.removeValue(forKey: key)
+            lastAutoTried.removeValue(forKey: key)
+            rebuildRows()
+            autoConnectEligible()
+            return
         }
-
+        lobbyRedials.removeValue(forKey: key)
         if reason.contains("-3801") {
             resetStaleScreenCaptureTCC()
             _ = CGRequestScreenCaptureAccess()
@@ -1089,28 +1157,29 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             showSetupWindow()
         } else if authFailed {
             authFailedKeys.insert(key)
-            if removed?.usingStoredCredential == true {
-                sessionErrors[key] = "Stored credential rejected — click Pair… to re-pair"
-                showSetupWindow()
-            } else {
-                if let code = removed?.choice.code {
+            sessionErrors[key] = reason
+            if let code = current.choice.credential.code {
+                if choices.contains(where: { $0.peerKey == key && $0.credential.code == code }) {
                     authFailedCode[key] = code
+                } else {
+                    authFailedKeys.remove(key)
                 }
-                sessionErrors[key] = "Pairing code rejected"
+            } else {
+                showSetupWindow()
             }
         } else if reason != "Stopped by the Mac"
             && reason != "Receiver ended the session"
             && reason != "Thunderbolt link disconnected"
             && reason != "Receiver advertisement updated"
-            && reason != "Pairing credential updated" {
+            && reason != "Pairing credential updated"
+            && reason != "Pairing credential forgotten" {
             sessionErrors[key] = reason
         } else {
             sessionErrors.removeValue(forKey: key)
         }
 
         rebuildRows()
-        reconcileManualDisconnects()
-        if !authFailed && !manualDisconnects.contains(key) {
+        if !authFailed {
             let immediateReason = reason == "Receiver advertisement updated"
                 || reason == "Receiver panel changed; reconnect to resize"
                 || reason == "Pairing credential updated"
@@ -1119,8 +1188,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 cancelRetry(for: key)
                 reconnectBackoff.reset(for: key)
                 immediateRetryCause.removeValue(forKey: key)
-                lastAutoTriedCode.removeValue(forKey: key)
-                lastAutoTriedStored.removeValue(forKey: key)
+                lastAutoTried.removeValue(forKey: key)
             } else if immediateReason || (reason == "Thunderbolt link disconnected" && stillPresent) {
                 // Allow one fast retry per cause so a legitimate resize, re-pair
                 // or endpoint switch reconnects right away, but a repeating cause
@@ -1139,31 +1207,38 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 cancelRetry(for: key)
                 reconnectBackoff.reset(for: key)
                 immediateRetryCause.removeValue(forKey: key)
-                lastAutoTriedCode.removeValue(forKey: key)
-                lastAutoTriedStored.removeValue(forKey: key)
+                lastAutoTried.removeValue(forKey: key)
             } else {
                 immediateRetryCause.removeValue(forKey: key)
                 let delay = reconnectBackoff.recordFailure(for: key, now: ProcessInfo.processInfo.systemUptime)
                 scheduleRetry(for: key, delay: delay)
                 // Re-inspect Thunderbolt carrier state after an unexpected disconnect
                 // or connect failure in case a physical unplug missed AF_ROUTE.
-                if !wasActive || reason.contains("timed out") || reason.contains("unviable") || reason.contains("POSIX") {
+                if !current.state.isActive || reason.contains("timed out") || reason.contains("unviable") || reason.contains("POSIX") {
                     watcher.refresh()
                 }
             }
         }
+        // An import or forget may have put this same advertisement in the
+        // other key space. Connect under its new key only after teardown.
+        autoConnectEligible()
     }
 
     // MARK: - Actions
 
-    private func disconnectSession(for key: String) {
-        guard let active = sessions[key] else { return }
-        cancelRetry(for: key)
-        reconnectBackoff.reset(for: key)
-        immediateRetryCause.removeValue(forKey: key)
-        manualDisconnects.markDisconnected(key)
-        active.sender.stop()
-        rebuildRows()
+    // A stale menu or button must never send to a newer connection.
+    private func perform(_ action: ReceiverAction) {
+        if let offer = action.offer {
+            if pairingClient == nil, pairingOffers.contains(where: { $0.key == offer.key }) { showCodeSheet(offer) }
+            return
+        }
+        guard let actionSender = action.sender else {
+            if sessions[action.key] == nil { connectPeer(for: action.key) }
+            return
+        }
+        guard let session = sessions[action.key], session.sender === actionSender,
+              let command = action.command, session.state.action == command else { return }
+        actionSender.sendLobby(command)
     }
 
     private func connectPeer(for key: String) {
@@ -1172,34 +1247,21 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         cancelRetry(for: key)
         reconnectBackoff.reset(for: key)
         immediateRetryCause.removeValue(forKey: key)
-        manualDisconnects.clear(key)
         authFailedKeys.remove(key)
         authFailedCode.removeValue(forKey: key)
         sessionErrors.removeValue(forKey: key)
-        lastAutoTriedCode.removeValue(forKey: key)
-        lastAutoTriedStored.removeValue(forKey: key)
-        let stored = choice.hostID.flatMap { peerStore.lookup(hostID: $0) }
-        if stored == nil && choice.pairedOnly {
-            pairPressed()
-            return
-        }
-        startSession(for: choice, storedPeer: stored, rememberOnActive: false)
-    }
-
-    @objc private func menuDisconnectPressed(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        disconnectSession(for: key)
+        lastAutoTried.removeValue(forKey: key)
+        startSession(for: choice)
     }
 
     @objc private func menuDisconnectAllPressed() {
-        for key in Array(sessions.keys) {
-            disconnectSession(for: key)
+        for session in sessions.values where session.state.action == .release {
+            session.sender.sendLobby(.release)
         }
     }
 
-    @objc private func menuConnectPressed(_ sender: NSMenuItem) {
-        guard let key = sender.representedObject as? String else { return }
-        connectPeer(for: key)
+    @objc private func menuReceiverAction(_ sender: NSMenuItem) {
+        if let action = sender.representedObject as? ReceiverAction { perform(action) }
     }
 
     @objc private func menuShowWindowPressed() {
@@ -1207,12 +1269,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     @objc private func connectPressed() {
-        guard let key = selectedKey, let row = rows.first(where: { $0.key == key }) else { return }
-        if row.session != nil {
-            disconnectSession(for: key)
-            return
-        }
-        connectPeer(for: key)
+        if let key = selectedKey, let row = rows.first(where: { $0.key == key }), row.canAct { perform(row.menuAction) }
     }
 
     @objc private func pairPressed() {
@@ -1234,52 +1291,137 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         do {
             let peer = try PeerStore.parsePairingToken(rawToken)
             try peerStore.save(peer)
-            cancelRetry(for: peer.hostID)
-            reconnectBackoff.reset(for: peer.hostID)
-            immediateRetryCause.removeValue(forKey: peer.hostID)
-            authFailedKeys.remove(peer.hostID)
-            authFailedCode.removeValue(forKey: peer.hostID)
-            manualDisconnects.clear(peer.hostID)
-            sessionErrors.removeValue(forKey: peer.hostID)
-            lastAutoTriedStored.removeValue(forKey: peer.hostID)
-            lastAutoTriedCode.removeValue(forKey: peer.hostID)
             problem = nil
-            selectedKey = peer.hostID
-            rebuildRows()
-            if let matchingChoice = choices.first(where: { $0.hostID == peer.hostID || $0.peerKey == peer.hostID }) {
-                if let active = sessions[matchingChoice.peerKey] {
-                    // Stopping triggers ended(for:) which schedules autoConnectEligible()
-                    // with the newly saved stored credential once teardown finishes.
-                    active.sender.stop("Pairing credential updated")
-                } else {
-                    startSession(for: matchingChoice, storedPeer: peer, rememberOnActive: false)
-                }
-            }
+            selectedKey = ReceiverChoice.pairedKey(peer.hostID)
+            reloadStoredPeers(resetHostID: peer.hostID)
         } catch {
             problem = String(describing: error)
             render()
         }
     }
 
+    private func showCodeSheet(_ offer: PairingOffer) {
+        do {
+            try Spake2PlusProver.requireLibrary()
+        } catch {
+            pairingErrors[offer.key] = String(describing: error)
+            showNotice(String(describing: error), isError: true)
+            rebuildRows()
+            return
+        }
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Pair with \(offer.receiverName)"
+        alert.informativeText = "Type the 8-digit code shown on the receiver. The name \(offer.receiverName) is not verified until pairing succeeds; the receiver then asks to confirm this Mac's name."
+        alert.addButton(withTitle: "Pair")
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 180, height: 24))
+        field.placeholderString = "1234 5678"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        let response = alert.runModal()
+        let text = field.stringValue
+        field.stringValue = ""
+        guard response == .alertFirstButtonReturn, pairingClient == nil else { return }
+        var code: [UInt8]
+        do {
+            code = try PairingCode.pairingDigits(text)
+        } catch {
+            pairingErrors[offer.key] = String(describing: error)
+            rebuildRows()
+            return
+        }
+        defer { PairingCode.zero(&code) }
+        // The window may have closed, or been re-advertised, while the sheet was open.
+        guard let offer = pairingOffers.first(where: { $0.key == offer.key }) else {
+            showNotice(PairingFailure.windowClosed.description, isError: true)
+            render()
+            return
+        }
+        let client = CodePairingClient(offer: offer, code: code, name: PeerStore.localName)
+        pairingClient = (offer.key, client)
+        pairingErrors.removeValue(forKey: offer.key)
+        rebuildRows()
+        client.start { [weak self] result in
+            guard let self, self.pairingClient?.client === client else { return }
+            self.pairingClient = nil
+            switch result {
+            case .success(let granted):
+                self.pairedOffers.insert(offer.key)
+                self.selectedKey = ReceiverChoice.pairedKey(granted.hostID)
+                self.store(granted, notice: "Paired with \(granted.name)")
+            case .failure(let failure):
+                // The receiver counts attempts and shows its limit; a closed window answers the next try.
+                self.pairingErrors[offer.key] = failure.description
+                self.showNotice(failure.description, isError: true)
+                self.rebuildRows()
+            }
+        }
+    }
+
+    // Code pairing and cable remember store a credential the way a token import does.
+    private func store(_ result: PairingResult, notice text: String) {
+        do {
+            let peer = try peerStore.save(result)
+            SenderLog.info("\(text) (host=\(peer.hostID))")
+            showNotice(text, isError: false)
+            reloadStoredPeers(resetHostID: peer.hostID)
+        } catch {
+            showNotice("\(result.name) granted this Mac a credential, but it could not be stored: \(error)", isError: true)
+            rebuildRows()
+        }
+    }
+
+    private func showNotice(_ text: String, isError: Bool) {
+        notice = (text, isError)
+        noticeClear?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.notice = nil
+            self?.render()
+        }
+        noticeClear = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: work)
+    }
+
     @objc private func forgetPressed() {
         guard let key = selectedKey,
               let row = rows.first(where: { $0.key == key }),
               let stored = row.storedPeer else { return }
-        _ = peerStore.remove(hostID: stored.hostID)
-        cancelRetry(for: key)
-        cancelRetry(for: stored.hostID)
-        reconnectBackoff.reset(for: key)
-        reconnectBackoff.reset(for: stored.hostID)
-        immediateRetryCause.removeValue(forKey: key)
-        immediateRetryCause.removeValue(forKey: stored.hostID)
-        authFailedKeys.remove(key)
-        authFailedKeys.remove(stored.hostID)
-        authFailedCode.removeValue(forKey: key)
-        authFailedCode.removeValue(forKey: stored.hostID)
-        lastAutoTriedStored.removeValue(forKey: key)
-        lastAutoTriedStored.removeValue(forKey: stored.hostID)
-        sessionErrors.removeValue(forKey: key)
-        rebuildRows()
+        do {
+            _ = try peerStore.remove(hostID: stored.hostID)
+            problem = nil
+            reloadStoredPeers(resetHostID: stored.hostID)
+        } catch {
+            problem = "Could not forget \(stored.displayName): \(error)"
+            render()
+        }
+    }
+
+    private func reloadStoredPeers(resetHostID: String? = nil) {
+        let previous = Dictionary(uniqueKeysWithValues: storedPeers.map { ($0.hostID, $0.pskBase32) })
+        storedPeers = peerStore.all()
+        let current = Dictionary(uniqueKeysWithValues: storedPeers.map { ($0.hostID, $0.pskBase32) })
+        var changed = Set(previous.keys).union(current.keys).filter { previous[$0] != current[$0] }
+        if let resetHostID { changed.insert(resetHostID) }
+        for hostID in changed {
+            let key = ReceiverChoice.pairedKey(hostID)
+            cancelRetry(for: key)
+            reconnectBackoff.reset(for: key)
+            immediateRetryCause.removeValue(forKey: key)
+            authFailedKeys.remove(key)
+            authFailedCode.removeValue(forKey: key)
+            lobbyRedials.removeValue(forKey: key)
+            sessionErrors.removeValue(forKey: key)
+            lastAutoTried.removeValue(forKey: key)
+            // Importing a new key replaces a live paired connection; forgetting
+            // a key closes every live connection made with it, on any link.
+            if previous[hostID] != current[hostID] {
+                let reason = current[hostID] == nil ? "Pairing credential forgotten" : "Pairing credential updated"
+                sessions[key]?.sender.stop(reason)
+                handoffLAN[key]?.sender.stop(reason)
+            }
+        }
+        rematchAdvertisements()
     }
 
     @objc private func retryPressed() {
@@ -1287,19 +1429,16 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         discoveryErrorIsPolicy = false
         authFailedKeys.removeAll()
         authFailedCode.removeAll()
-        manualDisconnectClearWork?.cancel()
-        manualDisconnectClearWork = nil
-        manualDisconnects.clearAll()
+        lobbyRedials.removeAll()
         sessionErrors.removeAll()
-        lastAutoTriedCode.removeAll()
-        lastAutoTriedStored.removeAll()
+        lastAutoTried.removeAll()
         cancelAllRetries()
         reconnectBackoff.resetAll()
         immediateRetryCause.removeAll()
         refreshPermissions()
         discovery.restart()
+        reloadStoredPeers()
         watcher.refresh()
-        autoConnectEligible()
     }
 
     @objc private func recordingPressed() {

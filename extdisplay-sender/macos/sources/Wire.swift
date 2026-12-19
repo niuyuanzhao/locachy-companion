@@ -8,21 +8,119 @@ struct SenderError: Error, CustomStringConvertible {
     init(_ description: String) { self.description = description }
 }
 
-// OpenDisplay pv3 framing with a mandatory authenticated LOCachy v1 profile.
+// OpenDisplay pv3 framing over authenticated LOCachy TLS.
 // Discovery is separate and unauthenticated. No mirror fallback, clipboard,
 // file transfer, or power commands exist in the authenticated stream; the
 // sender only reports its own screen (screenState) for the receiver to follow.
 enum Wire {
     static let maxFrame = 8 * 1024 * 1024
     static let maxControl = 32767
-    static let identity = "locachy-extdisplay-v1"
-    // TLS_PSK_WITH_AES_128_GCM_SHA256: the only PSK suite Network.framework negotiates.
-    static let pskSuite: UInt16 = 0x00A8
-    static let alpn = "locachy-extdisplay-v1"
+    // Receiver-paced video, like RFB pull pacing (RFC 6143 §7.5.3): a receiver
+    // whose hello carries "frameAck":true answers every video message with one
+    // {"type":"frameShown"}, in order, once it has presented or dropped it. At
+    // most this many video messages are unacknowledged: one on the wire or
+    // decoding, one queued. EXTDISPLAY_FRAME_WINDOW in extdisplay-protocol.h
+    // is the same contract.
+    static let frameWindow = 2
+    // The session-code identity; paired credentials derive a fresh identity per dial.
+    static let identity = "locachy-session"
+    // TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256 (RFC 7905): PSK with an ephemeral key exchange.
+    static let pskSuite: UInt16 = 0xCCAC
+    static let alpn = "locachy-extdisplay-v2"
     static let capabilities = ["key", "button", "cancel", "pointer", "scroll"]
     static let optionalCapabilities = ["touch", "tablet", "capsLock", "screenState"]
     // Mac-authoritative Caps Lock state: {"type":"capsLockState","caps":Bool} (two keys only).
     static let capsLockStateField = "caps"
+
+    static func decodeHex(_ text: String, allowUppercase: Bool = false) -> Data? {
+        func nibble(_ byte: UInt8) -> UInt8? {
+            switch byte {
+            case 0x30...0x39: return byte - 0x30
+            case 0x61...0x66: return byte - 0x61 + 10
+            case 0x41...0x46 where allowUppercase: return byte - 0x41 + 10
+            default: return nil
+            }
+        }
+        let chars = Array(text.utf8)
+        guard chars.count.isMultiple(of: 2) else { return nil }
+        var out = Data(capacity: chars.count / 2)
+        for i in stride(from: 0, to: chars.count, by: 2) {
+            guard let hi = nibble(chars[i]), let lo = nibble(chars[i + 1]) else {
+                out.resetBytes(in: 0..<out.count)
+                return nil
+            }
+            out.append((hi << 4) | lo)
+        }
+        return out
+    }
+
+    static func hex(_ data: Data) -> String {
+        data.map { String(format: "%02x", $0) }.joined()
+    }
+
+    // Host IDs as locachy-pair writes them: 8-64 of [A-Za-z0-9_-].
+    static func validHostID(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard bytes.count >= 8 && bytes.count <= 64 else { return false }
+        return bytes.allSatisfy { b in
+            (b >= 0x30 && b <= 0x39)      // 0-9
+                || (b >= 0x41 && b <= 0x5a) // A-Z
+                || (b >= 0x61 && b <= 0x7a) // a-z
+                || b == 0x5f || b == 0x2d   // '_', '-'
+        }
+    }
+
+    // A name exactly as the wire carries it: at most 64 printable ASCII bytes.
+    static func wireName(_ value: Any?, allowEmpty: Bool) -> String? {
+        guard let text = value as? String, allowEmpty || !text.isEmpty, text.utf8.count <= 64,
+              text.utf8.allSatisfy({ (0x20...0x7e).contains($0) }) else { return nil }
+        return text
+    }
+
+    // Maps any text to a wire name: printable ASCII only, runs of spaces
+    // collapsed, trimmed, at most 64 bytes; `fallback` when nothing is left.
+    static func printableName(_ raw: String?, fallback: String) -> String {
+        guard let raw else { return fallback }
+        var out = ""
+        var prevSpace = false
+        for scalar in raw.unicodeScalars {
+            guard scalar.value >= 0x20, scalar.value <= 0x7e else { continue }
+            if scalar == " " {
+                if !out.isEmpty && !prevSpace { out.append(" "); prevSpace = true }
+            } else {
+                out.append(Character(scalar))
+                prevSpace = false
+            }
+            if out.count >= 64 { break }
+        }
+        let trimmed = out.trimmingCharacters(in: .whitespaces)
+        return trimmed.isEmpty ? fallback : trimmed
+    }
+
+    // This Mac's name for receivers: the computer name transliterated by ICU
+    // (Any-Latin; Latin-ASCII), then as printable ASCII, else "Mac".
+    static func localName(_ computerName: String?) -> String {
+        let latin = computerName?.applyingTransform(StringTransform("Any-Latin; Latin-ASCII"), reverse: false)
+        return printableName(latin ?? computerName, fallback: "Mac")
+    }
+
+    // Compact JSON with string values in the given key order, for messages the
+    // receiver documents byte for byte (lobby commands, pairing frames).
+    static func compactJSON(_ fields: KeyValuePairs<String, String>) -> Data {
+        func quoted(_ text: String) -> String {
+            var out = "\""
+            for scalar in text.unicodeScalars {
+                switch scalar {
+                case "\"": out += "\\\""
+                case "\\": out += "\\\\"
+                case _ where scalar.value < 0x20: out += String(format: "\\u%04x", scalar.value)
+                default: out.unicodeScalars.append(scalar)
+                }
+            }
+            return out + "\""
+        }
+        return Data(("{" + fields.map { quoted($0.key) + ":" + quoted($0.value) }.joined(separator: ",") + "}").utf8)
+    }
 
     static func frame(_ payload: Data) throws -> Data {
         guard !payload.isEmpty, payload.count <= maxFrame else { throw SenderError("Invalid frame size") }
@@ -36,10 +134,11 @@ enum Wire {
         guard bytes.count <= maxControl else { throw SenderError("Control message too large") }
         return bytes
     }
-    static func object(_ data: Data) throws -> [String: Any] {
+    // `typed` objects are messages and carry a string "type"; sealed pairing boxes do not.
+    static func object(_ data: Data, typed: Bool = true) throws -> [String: Any] {
         guard !data.isEmpty, data.count <= maxControl, data.first == 123,
               !data.contains(0), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              object["type"] is String else { throw SenderError("Invalid control message") }
+              !typed || object["type"] is String else { throw SenderError("Invalid control message") }
         return object
     }
     static func integer(_ object: [String: Any], _ name: String, _ range: ClosedRange<Int>) throws -> Int {
@@ -86,6 +185,8 @@ struct Panel: Equatable {
     let hostID: String?
     let peerGrantIdentity: String?
     let peerGrantCode: String?
+    // The receiver acknowledges every video message (Wire.frameWindow).
+    let frameAck: Bool
 
     var streamCodec: String {
         codec.hasPrefix("hevc") ? "hevc" : "h264"
@@ -119,16 +220,8 @@ struct Panel: Equatable {
     }
 
     private static func sanitizeHostID(_ raw: String?) -> String? {
-        guard let raw, !raw.isEmpty else { return nil }
-        let bytes = Array(raw.utf8)
-        guard bytes.count >= 8 && bytes.count <= 64 else { return nil }
-        let ok = bytes.allSatisfy { b in
-            (b >= 0x30 && b <= 0x39)
-                || (b >= 0x41 && b <= 0x5a)
-                || (b >= 0x61 && b <= 0x7a)
-                || b == 0x5f || b == 0x2d
-        }
-        return ok ? raw : nil
+        guard let raw, Wire.validHostID(raw) else { return nil }
+        return raw
     }
 
     private static func sanitizePeerIdentity(_ raw: String?) -> String? {
@@ -169,6 +262,7 @@ struct Panel: Equatable {
               let caps = hello["videoCaps"] as? [[String: Any]], !caps.isEmpty, caps.count <= 16
         else { throw SenderError("Receiver does not support the authenticated extended-display profile") }
         supportedInput = Set(input)
+        frameAck = hello["frameAck"] == nil ? false : try Wire.boolean(hello, "frameAck")
         let device = Self.sanitizeLabel(hello["device"] as? String)
         deviceName = device.isEmpty ? "LOCachy" : device
         hostName = Self.sanitizeLabel(hello["host"] as? String)
@@ -237,11 +331,232 @@ struct Panel: Equatable {
     }
 }
 
+enum LobbyCommand: Equatable {
+    case request, release
+    case rememberName(String)
+
+    // The receiver compares request byte for byte, so keys keep the documented order.
+    var payload: Data {
+        switch self {
+        case .request: return Wire.compactJSON(["type": "request"])
+        case .release: return Wire.compactJSON(["type": "release"])
+        case .rememberName(let name): return Wire.compactJSON(["type": "remember-name", "name": name])
+        }
+    }
+}
+
+// The credential a receiver grants, from a code pairing's "paired" box or a
+// cable "remembered" message; both carry the same four fields.
+struct PairingResult: Equatable {
+    let hostID: String
+    let peerID: String
+    let psk: Data
+    let name: String
+
+    // `marker` is the field naming the object: ("result", "paired") or ("type", "remembered").
+    init(_ object: [String: Any], marker: (key: String, value: String)) throws {
+        func lowerHex(_ text: String) -> Bool {
+            text.utf8.allSatisfy { (0x30...0x39).contains($0) || (0x61...0x66).contains($0) }
+        }
+        guard object.count == 5, object[marker.key] as? String == marker.value,
+              let host = object["host"] as? String, Wire.validHostID(host),
+              let peer = object["peer"] as? String, (16...32).contains(peer.utf8.count), lowerHex(peer),
+              let pskHex = object["psk"] as? String, pskHex.utf8.count == PairingCode.bytes * 2,
+              let psk = Wire.decodeHex(pskHex),
+              let name = Wire.wireName(object["name"], allowEmpty: false)
+        else { throw SenderError("The receiver sent an invalid \(marker.value) credential") }
+        hostID = host
+        peerID = peer
+        self.psk = psk
+        self.name = name
+    }
+}
+
+// One phase per authenticated connection. A redial always starts at greeting.
+enum ReceiverSession: Equatable {
+    enum Redial: Equatable {
+        case released
+        case replaced(by: String)
+
+        var detail: String {
+            switch self {
+            case .released: return "display disconnected"
+            case .replaced(let name): return name.isEmpty ? "switched to another host" : "switched to \(name)"
+            }
+        }
+    }
+
+    enum Event: Equatable {
+        case held(showing: String)
+        case start(Panel)
+        case control(Panel)
+        case resize
+        case redial(Redial)
+        case remember
+        case remembered(PairingResult)
+        case frameShown
+        case ignore
+    }
+
+    enum ReleaseProgress { case pending, sent, peerClosed }
+    case greeting
+    case held(showing: String)
+    // Held after the receiver asked to remember this session-code connection;
+    // `named` once remember-name went out. Hello ends it (the person declined
+    // or chose the slot); remembered returns to held.
+    case remembering(showing: String, named: Bool)
+    case active(Panel)
+    case releasing(ReleaseProgress)
+    case ended
+
+    var isActive: Bool {
+        if case .active = self { return true }
+        return false
+    }
+
+    // A nil storedHostID means the connection authenticated with the cable session code.
+    mutating func receive(_ object: [String: Any], storedHostID: String? = nil) throws -> Event {
+        let type = object["type"] as? String ?? ""
+        func name(_ key: String) throws -> String {
+            guard object.count == 2, let value = Wire.wireName(object[key], allowEmpty: true) else {
+                throw SenderError("Invalid \(type) message: expected a printable \(key) name of at most 64 bytes")
+            }
+            return value
+        }
+        switch self {
+        case .greeting, .held, .remembering:
+            switch type {
+            case "held":
+                let showing = try name("showing")
+                if case .remembering(_, let named) = self {
+                    self = .remembering(showing: showing, named: named)
+                } else {
+                    self = .held(showing: showing)
+                }
+                return .held(showing: showing)
+            case "hello":
+                let panel = try Panel(hello: object, discoveredHostID: storedHostID)
+                self = .active(panel)
+                return .start(panel)
+            case "remember":
+                guard case .held(let showing) = self, object.count == 1, storedHostID == nil else {
+                    throw SenderError("Unexpected remember: only a held session-code connection can be remembered, once per request")
+                }
+                self = .remembering(showing: showing, named: false)
+                return .remember
+            case "remembered":
+                guard case .remembering(let showing, true) = self else {
+                    throw SenderError("Unexpected remembered before this Mac sent its name")
+                }
+                let result = try PairingResult(object, marker: ("type", "remembered"))
+                self = .held(showing: showing)
+                return .remembered(result)
+            default:
+                throw SenderError("Expected hello or held from the receiver")
+            }
+        case .active(let panel):
+            switch type {
+            case "hello":
+                return try Panel(hello: object, discoveredHostID: storedHostID) == panel ? .ignore : .resize
+            case "replaced": break
+            case "held": throw SenderError("Unexpected held message during an active session")
+            case "frameShown":
+                guard object.count == 1 else { throw SenderError("Invalid frameShown message: expected no field besides type") }
+                return .frameShown
+            default: return .control(panel)
+            }
+        case .releasing:
+            guard type == "replaced" else { return .ignore }
+        case .ended:
+            return .ignore
+        }
+        let by = try name("by")
+        self = .ended
+        return .redial(.replaced(by: by))
+    }
+
+    mutating func send(_ command: LobbyCommand) -> Bool {
+        switch (self, command) {
+        case (.held, .request), (.remembering, .request): return true
+        case (.remembering(let showing, false), .rememberName):
+            self = .remembering(showing: showing, named: true)
+            return true
+        case (.active, .release):
+            self = .releasing(.pending)
+            return true
+        default: return false
+        }
+    }
+
+    // The receiver closes after processing release. Wait for both the send
+    // completion and the peer's EOF instead of racing a redial against release.
+    mutating func releaseProgress(_ event: ReleaseProgress) -> Redial? {
+        guard case .releasing(let previous) = self else { return nil }
+        if (previous == .sent && event == .peerClosed) || (previous == .peerClosed && event == .sent) {
+            self = .ended
+            return .released
+        }
+        self = .releasing(event)
+        return nil
+    }
+}
+
+// Which captured picture one session encodes next. The newest picture waits
+// while nothing may be encoded (latest wins), and a keyframe request rides
+// with the next picture taken. When the receiver acknowledges frames
+// (Panel.frameAck), video messages admitted but not yet sent (the caller's
+// `inFlight`) and sent but not yet shown stay within Wire.frameWindow;
+// without acknowledgements only the caller's own limits apply.
+struct FrameWindow<Picture> {
+    let acknowledged: Bool
+    private(set) var unshown = 0
+    private(set) var waiting: Picture?
+    private(set) var keyframeDue = true
+
+    init(acknowledged: Bool) { self.acknowledged = acknowledged }
+
+    func hasRoom(inFlight: Int) -> Bool {
+        !acknowledged || inFlight + unshown < Wire.frameWindow
+    }
+
+    // Returns true when the picture replaced one that was still waiting.
+    @discardableResult
+    mutating func hold(_ picture: Picture) -> Bool {
+        defer { waiting = picture }
+        return waiting != nil
+    }
+
+    mutating func take() -> (picture: Picture, keyframe: Bool)? {
+        guard let picture = waiting else { return nil }
+        defer { waiting = nil; keyframeDue = false }
+        return (picture, keyframeDue)
+    }
+
+    mutating func discardWaiting() { waiting = nil }
+    mutating func requestKeyframe() { keyframeDue = true }
+
+    // One video message went to the transport.
+    mutating func sent() { if acknowledged { unshown += 1 } }
+
+    // One frameShown arrived; one that matches no sent video message is a
+    // protocol error that ends the session.
+    mutating func shown() throws {
+        guard unshown > 0 else {
+            throw SenderError(acknowledged
+                ? "Receiver sent more frameShown messages than video frames"
+                : "Receiver sent frameShown although its hello did not offer frameAck")
+        }
+        unshown -= 1
+    }
+}
+
 // A bounded incremental reader. Failure poisons the stream; no resynchronizing
 // through attacker-controlled bytes after a malformed length or truncated EOF.
 struct FrameReader {
+    private let limit: Int
     private var bytes = Data()
     private var failed = false
+    init(limit: Int = Wire.maxControl) { self.limit = limit }
     mutating func feed(_ chunk: Data, receive: (Data) throws -> Void) throws {
         guard !failed else { throw SenderError("Poisoned frame stream") }
         do {
@@ -251,13 +566,13 @@ struct FrameReader {
             bytes.append(chunk)
             while bytes.count >= 4 {
                 let size = bytes.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
-                guard size > 0, size <= Wire.maxControl else { throw SenderError("Invalid control frame length") }
+                guard size > 0, size <= limit else { throw SenderError("Invalid control frame length") }
                 guard bytes.count >= size + 4 else { break }
                 let payload = Data(bytes.dropFirst(4).prefix(size))
                 bytes.removeFirst(size + 4)
                 try receive(payload)
             }
-            guard bytes.count <= Wire.maxControl + 4 else { throw SenderError("Control buffer overflow") }
+            guard bytes.count <= limit + 4 else { throw SenderError("Control buffer overflow") }
         } catch { failed = true; bytes.removeAll(); throw error }
     }
     func finish() throws {
