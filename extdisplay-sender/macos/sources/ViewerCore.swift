@@ -1,0 +1,351 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The parts of a view (another computer's picture in a window here) that need
+// no window, GPU or connection: sizes and their pacing, the messages, access
+// units, acknowledgements and colour.
+import Foundation
+import simd
+
+enum StreamCodec: String {
+    case h264, hevc
+
+    // streamConfig names a codec as videoCaps does; the profile is in the parameter sets.
+    init?(wire: String) {
+        switch wire {
+        case "h264": self = .h264
+        case "hevc", "hevc420", "hevc444": self = .hevc
+        default: return nil
+        }
+    }
+}
+
+struct StreamSize: Equatable, CustomStringConvertible {
+    let width: Int
+    let height: Int
+    var description: String { "\(width) x \(height)" }
+
+    // The nearest size the stream can have that is not larger: even sides, within the limits.
+    init(fitting width: Int, _ height: Int) {
+        func side(_ value: Int, _ limit: Int) -> Int { max(Wire.sides.lowerBound, min(value, limit)) & ~1 }
+        self.width = side(width, Wire.sides.upperBound)
+        self.height = side(height, min(Wire.sides.upperBound, Wire.maxPixels / self.width))
+    }
+
+    // A typed size is taken as it is or refused with the reason, never changed.
+    init(typed width: String, _ height: String) throws {
+        func side(_ text: String, _ name: String) throws -> Int {
+            guard let value = Int(text.trimmingCharacters(in: .whitespaces)), Wire.sides.contains(value),
+                  value.isMultiple(of: 2) else {
+                throw SenderError("The \(name) must be an even number of pixels from \(Wire.sides.lowerBound) to \(Wire.sides.upperBound).")
+            }
+            return value
+        }
+        self.width = try side(width, "width")
+        self.height = try side(height, "height")
+        guard self.width * self.height <= Wire.maxPixels else {
+            throw SenderError("\(self) has more than the \(Wire.maxPixels) pixels a stream can carry.")
+        }
+    }
+}
+
+// What the viewer asks for, in hello and then in displayConfig.
+struct DisplayRequest: Equatable {
+    var size: StreamSize
+    let scale: Double
+    let rate: Int
+
+    init(size: StreamSize, scale: Double, rate: Int) {
+        self.size = size
+        self.scale = min(Wire.scales.upperBound, max(Wire.scales.lowerBound, scale))
+        self.rate = min(Wire.frameRates.upperBound, max(Wire.frameRates.lowerBound, rate))
+    }
+
+    var fields: [String: Any] {
+        ["pixelsWide": size.width, "pixelsHigh": size.height, "scale": scale, "displayMaxFrameRate": rate]
+    }
+    var message: [String: Any] { fields.merging(["type": "displayConfig"]) { $1 } }
+}
+
+// One request at a time: every one is answered by one streamConfig, and only
+// that answer lets the next one go. In between, only the newest waits.
+struct RequestPacer {
+    private(set) var asked: DisplayRequest? // The last one sent; hello is the first.
+    private(set) var unanswered = false
+    private(set) var waiting: DisplayRequest?
+    var negotiated = false // welcome carried displayConfig.
+
+    mutating func hello(_ request: DisplayRequest) {
+        asked = request
+        unanswered = true
+    }
+
+    // Returns the request to send now, if any.
+    mutating func want(_ request: DisplayRequest) -> DisplayRequest? {
+        waiting = request
+        return next()
+    }
+
+    // A streamConfig came. A smaller size than asked is the sender's limit, so
+    // the granted size counts as what was asked and is not requested again.
+    mutating func answered(_ size: StreamSize) -> DisplayRequest? {
+        unanswered = false
+        if waiting == asked { waiting = nil }
+        asked?.size = size
+        return next()
+    }
+
+    // The stream is as asked, and nothing else is under way.
+    func satisfied(_ request: DisplayRequest) -> Bool { !unanswered && waiting == nil && asked == request }
+
+    private mutating func next() -> DisplayRequest? {
+        guard asked != nil, !unanswered, let request = waiting else { return nil }
+        waiting = nil
+        guard negotiated, request != asked else { return nil }
+        asked = request
+        unanswered = true
+        return request
+    }
+}
+
+struct StreamConfig: Equatable {
+    let codec: StreamCodec
+    let size: StreamSize
+    let rate: Int
+
+    init(_ object: [String: Any]) throws {
+        guard let name = object["codec"] as? String, let codec = StreamCodec(wire: name) else {
+            throw SenderError("The stream uses an unknown codec")
+        }
+        self.codec = codec
+        let sides = 1...Wire.sides.upperBound
+        let width = try Wire.integer(object, "width", sides), height = try Wire.integer(object, "height", sides)
+        size = StreamSize(fitting: width, height)
+        guard size.width == width, size.height == height else {
+            throw SenderError("The stream has an unusable size (\(width) x \(height))")
+        }
+        rate = try Wire.integer(object, "framesPerSecond", Wire.frameRates)
+    }
+}
+
+// The messages both ends agree on before the first picture, and what they agreed.
+struct ViewerProfile: Equatable {
+    static let optionalInput = ["capsLock", "screenState", "motion"]
+
+    let input: Set<String>
+    let displayConfig: Bool
+
+    static func hello(_ request: DisplayRequest, videoCaps: [String], host: String) -> [String: Any] {
+        let side = Wire.sides.upperBound
+        return request.fields.merging([
+            "type": "hello", "pv": 3, "locachy": 1, "device": "Mac", "host": host,
+            "extendedOnly": true, "frameAck": true, "displayConfig": true,
+            "panel": ["pixelsWide": request.size.width, "pixelsHigh": request.size.height, "scale": request.scale] as [String: Any],
+            "maxEncodeWide": side, "maxEncodeHigh": side,
+            "videoCaps": videoCaps.map {
+                ["codec": $0, "maxWidth": side, "maxHeight": side, "maxFrameRate": request.rate] as [String: Any]
+            },
+            "input": Wire.capabilities + optionalInput
+        ]) { $1 }
+    }
+
+    init(welcome object: [String: Any]) throws {
+        guard try Wire.integer(object, "locachy", 1...1) == 1, try Wire.boolean(object, "extended"),
+              let input = object["input"] as? [String], Set(Wire.capabilities).isSubset(of: Set(input)) else {
+            throw SenderError("The other computer answered with an incompatible profile")
+        }
+        self.input = Set(input)
+        displayConfig = object["displayConfig"] == nil ? false : try Wire.boolean(object, "displayConfig")
+    }
+}
+
+// How far a view has come. `held`: a computer in send mode has not chosen this
+// Mac; with a name, that computer sees its screen. It comes before every
+// `waiting` there, usually for a moment only.
+enum ViewState: Equatable {
+    case connecting, held(String), waiting, showing, locked, ended(String)
+
+    // After a broken link the receiver may still hold this Mac's last view and name this Mac itself.
+    init(heldFor name: String, thisMac: String) { self = .held(name == thisMac ? "" : name) }
+
+    // There is something to see: only this clears the reconnect backoff and the
+    // reason why the last connection ended.
+    var works: Bool { self == .showing || self == .locked }
+
+    // Its window has nothing to wait for here at the moment.
+    var isElsewhere: Bool {
+        if case .held(let name) = self { return !name.isEmpty }
+        return false
+    }
+
+    // For the menu; `reason` is why the last connection ended.
+    func words(reason: String?) -> String {
+        switch self {
+        case .showing: return "its screen is open"
+        case .locked: return "its screen is locked"
+        case .held(let name) where !name.isEmpty: return "showing its screen on \(name)"
+        case .held: return reason ?? "waiting to be chosen there"
+        case .connecting: return reason ?? "connecting to its screen…"
+        case .waiting, .ended: return reason ?? "waiting for its picture…"
+        }
+    }
+}
+
+// Why there is no desktop to show at the moment ("unavailable", the last
+// message before the connection ends). The view goes on waiting.
+enum ViewUnavailable: String {
+    case gaming, stopped
+
+    func words(_ name: String) -> String {
+        switch self {
+        case .gaming: return "\(name) is running a gaming session on its own screens."
+        case .stopped: return "\(name)'s desktop ended or could not start."
+        }
+    }
+}
+
+// Exactly one frameShown per video message, in the order they came, once that
+// picture was presented or dropped. Pictures are presented in order, but one
+// can be dropped (a decoding error) while an earlier one still waits for the
+// screen, so a message is acknowledged only after all before it.
+// While nobody can see the window the acknowledgements are held back: that
+// closes the sender's frame window (Wire.frameWindow), so it stops encoding and
+// sending until they come. Neither end has a deadline for them; pings go on.
+struct FrameLedger {
+    private(set) var received = 0
+    private(set) var acknowledged = 0
+    private(set) var paused = false
+    private var settled = 0 // Presented or dropped, with everything before it.
+    private var dropped = Set<Int>()
+
+    mutating func receive() -> Int {
+        received += 1
+        return received
+    }
+
+    // Both return how many frameShown are due now; 0 for what was already settled.
+    mutating func drop(_ id: Int) -> Int {
+        guard id > settled, id <= received else { return 0 }
+        dropped.insert(id)
+        return due()
+    }
+
+    // A presented picture also settles everything before it: it replaced that.
+    mutating func present(_ id: Int) -> Int {
+        guard id > settled, id <= received else { return 0 }
+        settled = id
+        dropped = dropped.filter { $0 > id }
+        return due()
+    }
+
+    // The window is hidden, or the display asleep.
+    mutating func pause() { paused = true }
+
+    // It can be seen again. Nothing sent so far is still to be reported: a
+    // hidden window presents nothing, and the last picture is drawn again.
+    mutating func resume() -> Int {
+        guard paused else { return 0 }
+        paused = false
+        return received > settled ? present(received) : due()
+    }
+
+    private mutating func due() -> Int {
+        while dropped.remove(settled + 1) != nil { settled += 1 }
+        guard !paused else { return 0 }
+        defer { acknowledged = settled }
+        return settled - acknowledged
+    }
+}
+
+// One video message as VideoToolbox takes it: the parameter sets apart, every
+// other NAL unit after its four-byte length.
+struct AccessUnit: Equatable {
+    static let prefixMax = 256 // EXTDISPLAY_PREFIX_MAX: telemetry before the first start code.
+    static let soundMagic = Data("LAU1".utf8)
+
+    var parameterSets: [Data] = [] // H.264 SPS, PPS; HEVC VPS, SPS, PPS; in stream order.
+    var sample = Data()
+    var keyframe = false
+
+    static func isSound(_ payload: Data) -> Bool { payload.starts(with: soundMagic) }
+
+    init?(_ payload: Data, codec: StreamCodec) {
+        let units = Self.split(payload)
+        guard !units.isEmpty else { return nil }
+        sample.reserveCapacity(payload.count + units.count)
+        for unit in units {
+            let type = codec == .h264 ? payload[unit.lowerBound] & 0x1f : payload[unit.lowerBound] >> 1 & 0x3f
+            switch (codec, type) {
+            case (.h264, 7), (.h264, 8), (.hevc, 32...34):
+                parameterSets.append(payload.subdata(in: unit))
+                continue
+            case (.h264, 9), (.hevc, 35): continue // Access unit delimiters mean nothing in a sample.
+            case (.h264, 5), (.hevc, 16...21): keyframe = true // IDR; every HEVC random access type.
+            default: break
+            }
+            withUnsafeBytes(of: UInt32(unit.count).bigEndian) { sample.append(contentsOf: $0) }
+            sample.append(payload[unit])
+        }
+        guard !sample.isEmpty else { return nil }
+    }
+
+    // The NAL units of an Annex-B payload, without start codes. None when it
+    // does not begin with a start code after an optional prefix.
+    static func split(_ payload: Data) -> [Range<Int>] {
+        payload.withUnsafeBytes { bytes -> [Range<Int>] in
+            let count = bytes.count, base = payload.startIndex
+            var found: [Range<Int>] = []
+            var begin: Int? // Of the unit being scanned.
+            var at = 0
+            while at + 2 < count {
+                let third = bytes[at + 2]
+                if third > 1 { at += 3; continue }
+                guard third == 1, bytes[at] == 0, bytes[at + 1] == 0 else { at += 1; continue }
+                if let begin {
+                    var end = at
+                    while end > begin, bytes[end - 1] == 0 { end -= 1 } // Trailing zeros belong to no unit.
+                    guard end > begin else { return [] }
+                    found.append(base + begin..<base + end)
+                } else {
+                    let start = at > 0 && bytes[at - 1] == 0 ? at - 1 : at
+                    guard start <= prefixMax, start == 0 || bytes[0] == UInt8(ascii: "{") else { return [] }
+                }
+                begin = at + 3
+                at += 3
+            }
+            guard let begin, begin < count else { return [] }
+            found.append(base + begin..<base + count)
+            return found
+        }
+    }
+}
+
+// Y'CbCr to RGB as the shader applies it: matrix * (sample - offset). Its
+// memory layout is the shader's struct Colour.
+struct ColourMatrix: Equatable {
+    enum Standard { case bt709, bt601, bt2020 }
+
+    var matrix: simd_float3x3
+    var offset: SIMD3<Float>
+    var chromaScale: SIMD2<Float> // Chroma samples per picture pixel.
+
+    init(_ standard: Standard, fullRange: Bool, chromaScale: SIMD2<Float>) {
+        let red: Float, blue: Float
+        switch standard {
+        case .bt709: (red, blue) = (0.2126, 0.0722)
+        case .bt601: (red, blue) = (0.299, 0.114)
+        case .bt2020: (red, blue) = (0.2627, 0.0593)
+        }
+        let green = 1 - red - blue
+        // Limited range: 219 luma and 224 chroma steps of 255.
+        let luma: Float = fullRange ? 1 : 255 / 219, chroma: Float = fullRange ? 1 : 255 / 224
+        matrix = simd_float3x3(columns: (
+            SIMD3(luma, luma, luma),
+            SIMD3(0, -2 * blue * (1 - blue) / green, 2 * (1 - blue)) * chroma,
+            SIMD3(2 * (1 - red), -2 * red * (1 - red) / green, 0) * chroma))
+        offset = SIMD3(fullRange ? 0 : 16, 128, 128) / 255
+        self.chromaScale = chromaScale
+    }
+
+    func rgb(_ sample: SIMD3<Float>) -> SIMD3<Float> {
+        simd_clamp(matrix * (sample - offset), SIMD3(repeating: 0), SIMD3(repeating: 1))
+    }
+}

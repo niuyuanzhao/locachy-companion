@@ -11,6 +11,8 @@ struct StoredPeer: Codable, Equatable {
     let pskBase32: String
     let createdAt: String
     var lastUsedAt: String
+    // The switch "Show NAME's screen"; nil, as in older files, is off.
+    var showsScreen: Bool? = nil
 
     func matches(_ advertisement: DiscoveryAdvertisement) -> Bool {
         guard !advertisement.tags.isEmpty else { return false }
@@ -23,6 +25,17 @@ struct StoredPeer: Codable, Equatable {
             fputs("locachy-macos: Invalid discovery credential for \(hostID): \(error)\n", stderr)
             return false
         }
+    }
+}
+
+extension SecureTransport {
+    // Discovery is not authorization: the interface is checked again right before a dial.
+    convenience init(endpoint: ReceiverEndpoint, peer: StoredPeer, role: SessionRole) throws {
+        try LinkInterfaces.require(endpoint)
+        var key = try PeerStore.decodePSK(peer.pskBase32)
+        defer { key.resetBytes(in: 0..<key.count) }
+        try self.init(endpoint: endpoint, key: key, identity: PSKDerivation.pairedIdentity(psk: key, role: role),
+                      storedHostID: peer.hostID, role: role)
     }
 }
 
@@ -232,14 +245,16 @@ final class PeerStore {
                 env.peers.removeValue(forKey: oldest)
             }
         }
-        let created = env.peers[peer.hostID]?.createdAt ?? (peer.createdAt.isEmpty ? nowStamp : peer.createdAt)
+        let previous = env.peers[peer.hostID]
+        let created = previous?.createdAt ?? (peer.createdAt.isEmpty ? nowStamp : peer.createdAt)
         let normalized = StoredPeer(
             hostID: peer.hostID,
             displayName: Wire.printableName(peer.displayName, fallback: peer.hostID),
             identity: peer.identity,
             pskBase32: canonical,
             createdAt: created,
-            lastUsedAt: peer.lastUsedAt.isEmpty ? nowStamp : peer.lastUsedAt
+            lastUsedAt: peer.lastUsedAt.isEmpty ? nowStamp : peer.lastUsedAt,
+            showsScreen: peer.showsScreen ?? previous?.showsScreen
         )
         env.peers[peer.hostID] = normalized
         try storeLocked(env)
@@ -257,21 +272,31 @@ final class PeerStore {
     }
 
     func touchLastUsed(hostID: String, displayName: String? = nil) {
-        guard Wire.validHostID(hostID) else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        var env = loadLocked()
-        guard var existing = env.peers[hostID] else { return }
-        existing.lastUsedAt = ISO8601DateFormatter().string(from: Date())
-        if let displayName {
-            existing.displayName = Wire.printableName(displayName, fallback: existing.displayName)
-        }
-        env.peers[hostID] = existing
         do {
-            try storeLocked(env)
+            try update(hostID: hostID) { peer in
+                peer.lastUsedAt = ISO8601DateFormatter().string(from: Date())
+                if let displayName {
+                    peer.displayName = Wire.printableName(displayName, fallback: peer.displayName)
+                }
+            }
         } catch {
             fputs("locachy-macos: Could not update pairing metadata for \(hostID): \(error)\n", stderr)
         }
+    }
+
+    func setShowsScreen(_ on: Bool, hostID: String) throws {
+        try update(hostID: hostID) { $0.showsScreen = on }
+    }
+
+    // Changes what is stored about a paired receiver; an unknown one stays unknown.
+    private func update(hostID: String, _ change: (inout StoredPeer) -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var env = loadLocked()
+        guard var peer = env.peers[hostID] else { return }
+        change(&peer)
+        env.peers[hostID] = peer
+        try storeLocked(env)
     }
 
     @discardableResult

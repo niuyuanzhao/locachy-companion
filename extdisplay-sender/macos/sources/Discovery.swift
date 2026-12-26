@@ -62,32 +62,61 @@ struct ReceiverChoice: Equatable, RankedEndpoint {
     let port: UInt16
     let credential: Credential
     let rank: EndpointRank
+    var role = SessionRole.display
+    // A receiver in send mode: its screen wants to be shown now.
+    var asksNow = false
 
-    var id: String { "\(link.index)/\(name)" }
-    var peerKey: String { credential.peer.map { Self.pairedKey($0.hostID) } ?? "instance:\(name)" }
-    var receiverKey: String { peerKey }
+    // The receiver's instance name stands for one opening of its program: it
+    // stays when the offer goes out again with a new nonce (a pairing window, a
+    // new pairing). On a wireless interface its token is complemented.
+    var opening: String {
+        guard rank == .wirelessLAN, let token = Wire.decodeHex(String(name.suffix(16))) else { return name }
+        return name.dropLast(16) + Wire.hex(Data(token.map(~)))
+    }
+
+    // One dial target. The two directions of one receiver are two of them.
+    var id: String { "\(role)/\(link.index)/\(name)" }
+    // One path to the receiver: the link and the address on it.
+    var endpointKey: String { "\(link.index)/\(address)" }
+    var peerKey: String { credential.peer.map { Self.pairedKey($0.hostID) } ?? Self.instanceKey(name) }
+    // One session: the receiver and the direction. Routing, backoff and errors are kept per session.
+    var sessionKey: String { role == .view ? Self.viewKey(peerKey) : peerKey }
+    var receiverKey: String { sessionKey }
     static func pairedKey(_ hostID: String) -> String { "paired:\(hostID)" }
+    static func instanceKey(_ name: String) -> String { "instance:\(name)" }
+    static func viewKey(_ peerKey: String) -> String { "view:\(peerKey)" }
 }
 
 // One endpoint per receiver, the best-ranked one; stable discovery order breaks
 // ties and orders receivers within a rank. A worse-ranked offer never hides a
-// better one for the same receiver or displaces one within the dial cap.
+// better one for the same receiver or displaces one within the dial cap. A
+// skipped (unreachable) endpoint yields to any other endpoint of its receiver;
+// when every endpoint is skipped, the best-ranked one is still dialed.
 enum ReceiverRouting {
-    static func preferred<Endpoint: RankedEndpoint>(_ offers: [Endpoint]) -> [Endpoint] {
-        var best: [String: Endpoint] = [:]
+    static func preferred<Endpoint: RankedEndpoint>(_ offers: [Endpoint],
+                                                    skipping skipped: (Endpoint) -> Bool = { _ in false }) -> [Endpoint] {
+        var best: [String: (offer: Endpoint, skipped: Bool)] = [:]
         var order: [String] = []
         for offer in offers {
             let key = offer.receiverKey
+            let isSkipped = skipped(offer)
             if let previous = best[key] {
-                guard offer.rank < previous.rank else { continue }
+                guard isSkipped == previous.skipped ? offer.rank < previous.offer.rank : previous.skipped else { continue }
             } else {
                 order.append(key)
             }
-            best[key] = offer
+            best[key] = (offer, isSkipped)
         }
-        return order.enumerated().compactMap { index, key in best[key].map { (index, $0) } }
+        return order.enumerated().compactMap { index, key in best[key].map { (index, $0.offer) } }
             .sorted { ($0.1.rank, $0.0) < ($1.1.rank, $1.0) }
             .map(\.1)
+    }
+
+    // A transport-level end reported by SecureTransport: no answer (a timeout),
+    // an unviable path, or a POSIX error such as unreachable, refused or reset.
+    // Authentication refusals are flagged apart from the reason.
+    static func isPathFailure(_ reason: String) -> Bool {
+        ["timed out", "unviable", "POSIX"].contains { reason.contains($0) }
     }
 
     // Only a move to a better-ranked endpoint of the same paired receiver may
@@ -95,8 +124,27 @@ enum ReceiverRouting {
     // one authenticates.
     static func canDial(_ offer: ReceiverChoice, beside current: ReceiverChoice?) -> Bool {
         guard let current else { return true }
-        return current.peerKey == offer.peerKey && offer.rank < current.rank
+        return current.sessionKey == offer.sessionKey && offer.rank < current.rank
             && current.credential == offer.credential && offer.credential.peer != nil
+    }
+
+    // Whether the computer behind a session-code connection has been paired in
+    // the meantime, over the network say: its offer on that link then matches a
+    // stored credential.
+    static func isPairedNow(_ connection: ReceiverChoice, _ offers: [ReceiverChoice]) -> Bool {
+        connection.credential.peer == nil && offers.contains {
+            $0.name == connection.name && $0.link == connection.link && $0.credential.peer != nil
+        }
+    }
+
+    // Whether a connection leaves its endpoint for a better one. A display keeps
+    // the old connection until the new one works, so it may try again once a
+    // mark has lapsed. A view gives its picture up first: an endpoint that did
+    // not answer is no reason for that until its path has changed.
+    static func shouldMove(_ current: ReceiverChoice, to offer: ReceiverChoice,
+                           unreachable: UnreachableEndpoints, now: TimeInterval) -> Bool {
+        canDial(offer, beside: current) && !unreachable.contains(offer.endpointKey, now: now)
+            && (offer.role == .display || !unreachable.hasFailed(offer.endpointKey))
     }
 }
 
@@ -108,6 +156,11 @@ struct DiscoveryAdvertisement: Equatable {
     var pairName: String? = nil
     // A LAN publication on the receiver's wireless interface (`w=1`).
     var wireless = false
+    // What the receiver does (`o`): takes this Mac's picture, shows its own
+    // screen to paired computers, asks them to show it now (send mode).
+    var displays = true
+    var sends = false
+    var asksNow = false
 }
 
 // An open pairing window on a LAN receiver that holds no credential of ours.
@@ -144,17 +197,27 @@ struct ResolvedReceiver {
                             receiverName: receiverName, rank: rank)
     }
 
-    func choice(matching peers: [StoredPeer]) -> ReceiverChoice? {
-        let credential: ReceiverChoice.Credential
-        if let peer = peers.first(where: { $0.matches(advertisement) }) {
-            credential = .paired(peer)
-        } else if link.kind == .cable, let code = advertisement.code {
-            credential = .session(code)
-        } else {
-            return nil
+    // The receiver's screen is offered only to a paired Mac, never for the
+    // cable's session code: in send mode that code is for pairing alone.
+    // `remembered` (peer key of an instance -> host ID) is what this Mac was
+    // told over the cable: that offer's tags do not know the new pairing yet.
+    func choice(matching peers: [StoredPeer], role: SessionRole = .display,
+                remembered: [String: String] = [:]) -> ReceiverChoice? {
+        var paired = peers.first { $0.matches(advertisement) }
+        if role != .display, paired == nil, let hostID = remembered[ReceiverChoice.instanceKey(name)] {
+            paired = peers.first { $0.hostID == hostID }
         }
-        return ReceiverChoice(name: name, link: link, address: address, port: DiscoveryProfile.port,
-                              credential: credential, rank: rank)
+        let session = link.kind == .cable ? advertisement.code.map(ReceiverChoice.Credential.session) : nil
+        let credential: ReceiverChoice.Credential?
+        switch role {
+        case .display: credential = advertisement.displays ? paired.map { .paired($0) } ?? session : nil
+        case .view: credential = advertisement.sends ? paired.map { .paired($0) } : nil
+        case .pairing: credential = advertisement.sends && !advertisement.displays && paired == nil ? session : nil
+        }
+        return credential.map {
+            ReceiverChoice(name: name, link: link, address: address, port: DiscoveryProfile.port,
+                           credential: $0, rank: rank, role: role, asksNow: role == .view && advertisement.asksNow)
+        }
     }
 }
 
@@ -167,10 +230,14 @@ enum DiscoveryProfile {
     // under its own instance and host name; absent means wired, and the cable
     // never carries it (extdisplay-broker-protocol.h).
     static let wirelessKey = "w"
-    private static let allowedTXTKeys = Set(["pv", "n", "code", "pair", "name", wirelessKey] + tagKeys)
+    // What the receiver offers, one letter each, others are ignored. Absent or
+    // `d`: a display; `s`: its screen, to paired computers; `n`: it wants to be
+    // shown now (send mode, `sn`).
+    static let offersKey = "o"
+    private static let knownTXTKeys = Set(["pv", "n", "code", "pair", "name", wirelessKey, offersKey] + tagKeys)
     private static let tagsPerField = 15
     private static let maxTags = 32
-    // Three 240-character tag fields plus pv, nonce, code, pair, name, w and DNS-SD length bytes.
+    // Three 240-character tag fields plus pv, nonce, code, pair, name, w, o and DNS-SD length bytes.
     static let maxTXTBytes = 1024
 
     static func validName(_ name: String) -> Bool {
@@ -189,9 +256,10 @@ enum DiscoveryProfile {
                   field.utf8.allSatisfy({ $0 >= 0x20 && $0 < 0x7f }) else { return nil }
             offset += count
             let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-            guard pair.count == 2 else { return nil }
             let key = pair[0].lowercased() // DNS-SD TXT keys are case-insensitive.
-            guard allowedTXTKeys.contains(key), fields[key] == nil else { return nil }
+            // A newer receiver's extra fields do not hide it (RFC 6763 6.3).
+            guard knownTXTKeys.contains(key) else { continue }
+            guard pair.count == 2, fields[key] == nil else { return nil }
             if key == wirelessKey, link != .lan || pair[1] != "1" { return nil }
             // Retain the key for duplicate detection, but never parse or save a
             // LAN code, and never offer pairing over the cable.
@@ -230,7 +298,10 @@ enum DiscoveryProfile {
             decoded.resetBytes(in: 0..<decoded.count)
         }
         return DiscoveryAdvertisement(nonce: nonce, tags: tags, code: code, pairName: pairName,
-                                      wireless: fields[wirelessKey] != nil)
+                                      wireless: fields[wirelessKey] != nil,
+                                      displays: fields[offersKey]?.contains("d") ?? true,
+                                      sends: fields[offersKey]?.contains("s") ?? false,
+                                      asksNow: fields[offersKey]?.contains("n") ?? false)
     }
 
     static func address(_ source: sockaddr_in6, on index: UInt32) -> String? {
@@ -290,6 +361,116 @@ struct ReconnectBackoff {
         failures.removeAll()
         earliestAttempt.removeAll()
     }
+}
+
+// Which offers are dialed without a click: a display (or the pairing on a
+// cable) whenever it is there, a receiver's screen while its switch
+// (StoredPeer.showsScreen) is on or the receiver asks for it (send mode).
+struct DialPolicy {
+    enum Decision: Equatable { case no, after(TimeInterval), now }
+
+    // Session key -> openings (ReceiverChoice.opening) whose screen the person
+    // closed, or whose stream this Mac cannot show. The next opening is dialed
+    // again, and this one when the person asks.
+    private var passedOver: [String: Set<String>] = [:]
+
+    func wants(_ offer: ReceiverChoice, switchedOn: Bool) -> Bool {
+        offer.role != .view || ((switchedOn || offer.asksNow) && passedOver[offer.sessionKey] == nil)
+    }
+
+    // `refused`: the credential, which only a new pairing replaces.
+    func decide(_ offer: ReceiverChoice?, switchedOn: Bool, refused: Bool,
+                backoff: ReconnectBackoff, now: TimeInterval) -> Decision {
+        guard let offer, !refused, wants(offer, switchedOn: switchedOn) else { return .no }
+        let delay = backoff.remainingDelay(for: offer.sessionKey, now: now)
+        return delay > 0 ? .after(delay) : .now
+    }
+
+    mutating func passOver(_ key: String, offers: [ReceiverChoice]) {
+        passedOver[key, default: []].formUnion(Self.openings(offers, of: key))
+    }
+
+    // The person asks for this view.
+    mutating func allow(_ key: String) { passedOver.removeValue(forKey: key) }
+
+    // The offers that are there now. Returns the sessions free to be dialed
+    // again. An offer that only goes away and comes back is no new opening.
+    mutating func update(_ offers: [ReceiverChoice]) -> [String] {
+        let free = passedOver.filter { key, old in !Self.openings(offers, of: key).isSubset(of: old) }.map(\.key)
+        free.forEach { allow($0) }
+        return free
+    }
+
+    private static func openings(_ offers: [ReceiverChoice], of key: String) -> Set<String> {
+        Set(offers.lazy.filter { $0.sessionKey == key }.map(\.opening))
+    }
+}
+
+// Receivers in send mode, by session key: their last offer asked for the screen
+// to be shown. When it goes away the mode was left, unless its link went with
+// it; a check of the links made after that decides. Without its link the view
+// waits for the next offer.
+struct SendModes {
+    private struct Links { var offered: Set<UInt32> = [], gone: Set<UInt32> = [] }
+    private var asked: [String: Links] = [:]
+
+    func asks(_ key: String) -> Bool { asked[key] != nil }
+
+    // The view offers that are there now. True when the links have to be checked.
+    mutating func update(_ offers: [ReceiverChoice]) -> Bool {
+        let current = Dictionary(grouping: offers, by: \.sessionKey)
+        for (key, links) in asked where current[key] == nil {
+            asked[key] = Links(gone: links.gone.union(links.offered))
+        }
+        for (key, offers) in current {
+            let links = offers.filter(\.asksNow).map(\.link.index)
+            asked[key] = links.isEmpty ? nil : Links(offered: Set(links))
+        }
+        return asked.values.contains { !$0.gone.isEmpty }
+    }
+
+    mutating func checked(linksUp: Set<UInt32>) {
+        for (key, links) in asked where !links.gone.isEmpty {
+            asked[key] = links.gone.isDisjoint(with: linksUp) ? Links() : nil
+        }
+    }
+}
+
+// Endpoints (link and address) whose path did not carry a connection. A mark
+// lasts until its advertisement goes away, the link topology changes, or the
+// longest reconnect backoff passes; that the endpoint failed is remembered
+// until one of the first two.
+struct UnreachableEndpoints {
+    static let lifetime = ReconnectBackoff.maxDelay
+
+    private var markedAt: [String: TimeInterval] = [:]
+    private var failed = Set<String>()
+
+    mutating func mark(_ endpoint: String, now: TimeInterval) {
+        markedAt[endpoint] = now
+        failed.insert(endpoint)
+    }
+
+    func hasFailed(_ endpoint: String) -> Bool { failed.contains(endpoint) }
+
+    func contains(_ endpoint: String, now: TimeInterval) -> Bool {
+        markedAt[endpoint].map { now - $0 < Self.lifetime } ?? false
+    }
+
+    // Drops expired marks and marks of endpoints no longer advertised; true when any was dropped.
+    mutating func prune(advertised: Set<String>, now: TimeInterval) -> Bool {
+        failed.formIntersection(advertised)
+        let count = markedAt.count
+        markedAt = markedAt.filter { advertised.contains($0.key) && now - $0.value < Self.lifetime }
+        return markedAt.count != count
+    }
+
+    mutating func removeAll() {
+        markedAt.removeAll()
+        failed.removeAll()
+    }
+
+    var nextExpiry: TimeInterval? { markedAt.values.min().map { $0 + Self.lifetime } }
 }
 
 // DNS-SD callbacks, references and their contexts all live on the main queue.

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pure fixtures: no interface enumeration, discovery, UI, TCC or Mac session.
+import CryptoKit
 import Darwin
 import dnssd
 import Foundation
@@ -119,11 +120,24 @@ enum ConnectionTests {
               "accepts all 32 tags across three TXT fields, beyond the old 512-byte limit")
         check(DiscoveryProfile.parseTXT(Data(repeating: 0, count: DiscoveryProfile.maxTXTBytes + 1)) == nil,
               "rejects TXT above the record size limit")
-        for field in ["hostid=0123456789abcdef", "paired=1", "extended=1", "t3=\(tagHex)", "extra=1"] {
-            check(DiscoveryProfile.parseTXT(txt(required + [field])) == nil
-                  && DiscoveryProfile.parseTXT(txt(required + [field]), link: .lan) == nil,
-                  "rejects unsupported TXT field \(field)")
+        let plain = DiscoveryProfile.parseTXT(txt(required))
+        for field in ["hostid=0123456789abcdef", "paired=1", "extended=1", "t3=\(tagHex)", "extra=1", "flag"] {
+            check(plain != nil && DiscoveryProfile.parseTXT(txt(required + [field])) == plain
+                  && DiscoveryProfile.parseTXT(txt(required + [field]), link: .lan) == plain,
+                  "ignores the unknown TXT field \(field) (RFC 6763 6.3)")
         }
+        for (field, displays, sends, now) in [(nil, true, false, false), ("o=ds", true, true, false), ("O=ds", true, true, false),
+                                              ("o=sn", false, true, true), ("o=ns", false, true, true), ("o=xsyn", false, true, true),
+                                              ("o=s", false, true, false), ("o=d", true, false, false), ("o=dsx", true, true, false),
+                                              ("o=", false, false, false)] as [(String?, Bool, Bool, Bool)] {
+            for link in [LinkKind.cable, .lan] {
+                let parsed = DiscoveryProfile.parseTXT(txt(required + [field].compactMap { $0 }), link: link)
+                check(parsed?.displays == displays && parsed?.sends == sends && parsed?.asksNow == now,
+                      "\(field ?? "no o field") on \(link.label): \(displays ? "" : "not ")a display, \(sends ? "sends" : "does not send") its screen\(now ? ", now" : "")")
+            }
+        }
+        check(DiscoveryProfile.parseTXT(txt(required + ["o=s", "O=ds"])) == nil && DiscoveryProfile.parseTXT(txt(required + ["o"])) == nil,
+              "rejects a duplicate o field and one without a value")
         let window = required + ["pair=1", "name=Desk A"]
         check(DiscoveryProfile.parseTXT(txt(window), link: .lan)?.pairName == "Desk A",
               "reads an open LAN pairing window and its unverified receiver name")
@@ -165,7 +179,6 @@ enum ConnectionTests {
             (required + ["t0=\(tagHex.uppercased())"], "uppercase tag"),
             (required + ["t0=1234"], "partial tag"),
             (required + ["t0="], "empty tag field"),
-            (required + ["t0=" + String(repeating: tagHex, count: 16)], "16 tags in one field"),
             (required + ["t1=\(tagHex)"], "missing preceding tag field"),
             (required + ["t0=\(tagHex)", "t1=\(tagHex)"], "unfilled preceding tag field"),
             (required + [full[0], full[1], full[2] + tagHex], "33 tags"),
@@ -205,6 +218,59 @@ enum ConnectionTests {
             let noCode = ResolvedReceiver(name: "LOCachy-a", link: link, address: "fe80::1", advertisement: pairedOnly)
             check(noCode.choice(matching: []) == nil && noCode.choice(matching: [peer])?.peerKey == paired?.peerKey,
                   "retains an unmatched advertisement and makes it eligible after import; matches by peer across instance names")
+            // The other direction: offered by o, and only to a stored credential.
+            var sending = both
+            sending.sends = true
+            var onlySending = sending
+            onlySending.displays = false
+            func offer(_ advertisement: DiscoveryAdvertisement, _ peers: [StoredPeer], _ role: SessionRole) -> ReceiverChoice? {
+                ResolvedReceiver(name: hostID, link: link, address: "fe80::1", advertisement: advertisement)
+                    .choice(matching: peers, role: role)
+            }
+            check(offer(both, [peer], .view) == nil && offer(sending, [peer], .view)?.credential == .paired(peer)
+                  && offer(sending, [peer], .display) == paired,
+                  "offers the screen of a receiver that sends beside its display")
+            check(offer(sending, [wrongPeer], .view) == nil && offer(onlySending, [], .view) == nil,
+                  "never offers a receiver's screen for the cable's session code")
+            check(offer(onlySending, [peer], .display) == nil && offer(onlySending, [], .display) == nil
+                  && offer(onlySending, [peer], .view) != nil,
+                  "never dials a receiver that only sends for display, neither paired nor with the session code")
+            if let view = offer(sending, [peer], .view), let display = offer(sending, [peer], .display) {
+                check(view.peerKey == display.peerKey && view.endpointKey == display.endpointKey
+                      && view.sessionKey == ReceiverChoice.viewKey(display.sessionKey) && display.sessionKey == display.peerKey
+                      && view.id != display.id && view != display,
+                      "keeps the two directions of one receiver apart as sessions on one path")
+                check(ReceiverRouting.preferred([view, display]) == [view, display]
+                      && !ReceiverRouting.canDial(view, beside: display) && ReceiverRouting.canDial(view, beside: nil),
+                      "routes each direction by itself")
+            } else { check(false, "resolve both directions of one receiver") }
+            // Send mode on the cable: a view for a paired Mac, else a connection for pairing alone.
+            var sendMode = onlySending
+            sendMode.asksNow = true
+            let unpaired = SessionRole.allCases.compactMap { offer(sendMode, [wrongPeer], $0) }
+            check(unpaired.map(\.role) == [.pairing] && unpaired.first?.credential == .session(sampleCode)
+                  && SessionRole.allCases.compactMap { offer(sendMode, [peer], $0) }.map(\.role) == [.view]
+                  && SessionRole.allCases.compactMap { offer(both, [], $0) }.map(\.role) == [.display],
+                  "a computer in send mode is dialed with the cable's code only to pair, once paired only for its screen, never for a display")
+            let cable = ResolvedReceiver(name: "send-instance", link: link, address: "fe80::1", advertisement: sendMode)
+            let known = [ReceiverChoice.instanceKey("send-instance"): hostID]
+            let other = StoredPeer(hostID: hostID, displayName: "Receiver", identity: peer.identity,
+                                   pskBase32: wrongPeer.pskBase32, createdAt: "", lastUsedAt: "")
+            check(cable.choice(matching: [other], role: .view, remembered: known)?.credential == .paired(other)
+                  && cable.choice(matching: [other], role: .pairing, remembered: known) == nil
+                  && cable.choice(matching: [], role: .pairing, remembered: known)?.credential == .session(sampleCode),
+                  "once remembered over the cable it is dialed as paired although its offer does not know the pairing yet")
+            // Paired by code over the network while the cable's session code waits.
+            if let waiting = offer(sendMode, [], .pairing), let view = offer(sendMode, [peer], .view),
+               let active = offer(both, [], .display), let display = offer(both, [peer], .display) {
+                let elsewhere = ResolvedReceiver(name: hostID, link: lanLink, address: "fe80::1", advertisement: sendMode)
+                    .choice(matching: [peer], role: .view)
+                check(ReceiverRouting.isPairedNow(waiting, [view]) && ReceiverRouting.isPairedNow(active, [display]),
+                      "sees that a computer known by its session code has been paired")
+                check(!ReceiverRouting.isPairedNow(waiting, [waiting]) && !ReceiverRouting.isPairedNow(waiting, [elsewhere].compactMap { $0 })
+                      && !ReceiverRouting.isPairedNow(view, [view]),
+                      "takes neither the same unpaired offer, nor one on another link, nor a paired connection for that")
+            } else { check(false, "resolve session-code and paired offers of one computer") }
             let rotated = DiscoveryAdvertisement(nonce: Data(count: 16), tags: pairedOnly.tags, code: nil)
             check(!peer.matches(rotated), "rejects a discovery tag made for a different nonce")
         } else {
@@ -262,6 +328,140 @@ enum ConnectionTests {
                     check(ReceiverRouting.preferred([wirelessOffer]) == [wirelessOffer]
                           && ReceiverRouting.canDial(wirelessOffer, beside: nil),
                           "falls back to the wireless endpoint only once the better ones and their connection are gone")
+                    // An endpoint whose path did not answer is skipped while its receiver has another.
+                    let cableDead = { (offer: ReceiverChoice) in offer.endpointKey == cableOffer.endpointKey }
+                    check(ReceiverRouting.preferred([cableOffer, lanOffer, wirelessOffer], skipping: cableDead) == [lanOffer]
+                          && ReceiverRouting.preferred([wirelessOffer, cableOffer], skipping: cableDead) == [wirelessOffer]
+                          && ReceiverRouting.preferred([cableOffer, wirelessOffer, lanOffer],
+                                                       skipping: { $0 != wirelessOffer }) == [wirelessOffer],
+                          "dials the next-ranked endpoint of a receiver whose better path did not answer")
+                    check(ReceiverRouting.preferred([wirelessOffer, lanOffer, cableOffer], skipping: { _ in true }) == [cableOffer]
+                          && ReceiverRouting.preferred([wirelessOffer, lanOffer], skipping: { _ in true }) == [lanOffer]
+                          && ReceiverRouting.preferred([cableOffer], skipping: cableDead) == [cableOffer],
+                          "keeps the best-ranked endpoint when every endpoint of the receiver did not answer")
+                    check(ReceiverRouting.preferred([otherWireless, cableOffer, lanOffer], skipping: cableDead) == [lanOffer, otherWireless]
+                          && ReceiverRouting.preferred([otherWireless, lanOffer],
+                                                       skipping: { $0.endpointKey == otherWireless.endpointKey }) == [lanOffer, otherWireless],
+                          "an unanswered path neither hides another receiver nor leaves its own receiver with nothing to dial")
+                    // A view has the same path preference and falls back the same way.
+                    let views = [wirelessOffer, lanOffer, cableOffer].map { offer -> ReceiverChoice in
+                        var view = offer
+                        view.role = .view
+                        return view
+                    }
+                    check(ReceiverRouting.preferred(views + [cableOffer]) == [views[2], cableOffer]
+                          && ReceiverRouting.preferred(views, skipping: cableDead) == [views[1]]
+                          && ReceiverRouting.canDial(views[2], beside: views[0]) && !ReceiverRouting.canDial(views[0], beside: views[1]),
+                          "prefers cable, wired and wireless for a view as for a display")
+                    // The cable is advertised but dead, and the network carries both directions.
+                    var paths = UnreachableEndpoints()
+                    let lapse = UnreachableEndpoints.lifetime
+                    let advertised = Set(views.map(\.endpointKey))
+                    func moves(_ from: ReceiverChoice, _ to: ReceiverChoice, _ now: TimeInterval) -> Bool {
+                        ReceiverRouting.shouldMove(from, to: to, unreachable: paths, now: now)
+                    }
+                    check(moves(views[1], views[2], 0) && moves(lanOffer, cableOffer, 0) && !moves(views[2], views[1], 0),
+                          "moves either direction to a better endpoint that has not failed, never to a worse one")
+                    paths.mark(cableOffer.endpointKey, now: 0)
+                    check(!moves(views[1], views[2], 1) && !moves(lanOffer, cableOffer, 1),
+                          "moves nothing to an endpoint that has just not answered")
+                    let lapsed = paths.prune(advertised: advertised, now: lapse)
+                    check(lapsed && moves(lanOffer, cableOffer, lapse) && !moves(views[1], views[2], lapse)
+                          && !moves(views[1], views[2], 100 * lapse),
+                          "a lapsed mark lets a display try the better endpoint again, but does not interrupt a running view")
+                    check(ReceiverRouting.preferred(views, skipping: { paths.contains($0.endpointKey, now: lapse) }) == [views[2]],
+                          "a view without a connection may try that endpoint again after the mark has lapsed")
+                    _ = paths.prune(advertised: advertised.subtracting([cableOffer.endpointKey]), now: lapse)
+                    check(moves(views[1], views[2], lapse), "moves a view once the failed endpoint was withdrawn and advertised anew")
+                    paths.mark(cableOffer.endpointKey, now: lapse)
+                    paths.removeAll()
+                    check(moves(views[1], views[2], lapse), "moves a view once the links have changed")
+                    // The switch "Show NAME's screen" against what happens to its view.
+                    var policy = DialPolicy()
+                    var backoff = ReconnectBackoff()
+                    let view = views[1]
+                    var second = ResolvedReceiver(name: "restarted-instance", link: lanLink, address: "fe80::2",
+                                                  advertisement: lanAdvertisement).choice(matching: [peer])
+                    second?.role = .view
+                    func dial(_ offer: ReceiverChoice?, on: Bool = true, refused: Bool = false, now: TimeInterval) -> DialPolicy.Decision {
+                        policy.decide(offer, switchedOn: on, refused: refused, backoff: backoff, now: now)
+                    }
+                    check(dial(view, on: false, now: 0) == .no && dial(lanOffer, on: false, now: 0) == .now,
+                          "with the switch off a screen is never dialed, and the extended display connects as before")
+                    check(dial(nil, now: 0) == .no && dial(view, now: 0) == .now,
+                          "with the switch on a screen is dialed as soon as it is offered, also at the app's start")
+                    check(dial(view, refused: true, now: 0) == .no, "a refused credential is not dialed again")
+                    // closing, refused off, refused busy, unavailable, a broken link and
+                    // closing a window that only waited are one case: the switch stays.
+                    let delay = backoff.recordFailure(for: view.sessionKey, now: 10)
+                    check(dial(view, now: 10) == .after(delay) && dial(view, now: 10 + delay) == .now && dial(lanOffer, now: 10) == .now,
+                          "a view that ended with its switch on is dialed again with the usual backoff, apart from its display")
+                    check(dial(nil, now: 10 + delay) == .no, "a view whose offer was withdrawn waits for the next one")
+                    backoff.reset(for: view.sessionKey)
+                    check(dial(second, now: 10) == .now, "dials the offer that follows at once")
+                    check(dial(view, on: false, now: 20) == .no && dial(view, now: 20) == .now,
+                          "a view closed while it showed the picture, which is the switch, stays closed until it is switched on")
+                    // Send mode: dialed whatever the switch says, until the person closes the picture.
+                    func sendMode(_ name: String, wireless: Bool = false) -> ReceiverChoice {
+                        ReceiverChoice(name: name, link: lanLink, address: "fe80::2", port: DiscoveryProfile.port, credential: .paired(peer),
+                                       rank: wireless ? .wirelessLAN : .wiredLAN, role: .view, asksNow: true)
+                    }
+                    let opening = sendMode("LOCachy-00112233445566ff"), wireless = sendMode("LOCachy-ffeeddccbbaa9900", wireless: true)
+                    let next = sendMode("LOCachy-8899aabbccddeeff")
+                    check(opening.opening == wireless.opening && opening.opening != next.opening && opening.opening == opening.name,
+                          "the wired and the wireless offer of one opening of the mode are one opening")
+                    check(dial(opening, on: false, now: 40) == .now && dial(opening, now: 40) == .now
+                          && dial(opening, on: false, refused: true, now: 40) == .no,
+                          "a computer in send mode is dialed with the switch off and on")
+                    policy.passOver(opening.sessionKey, offers: [opening])
+                    check(policy.update([opening, wireless]).isEmpty && policy.update([]).isEmpty && policy.update([wireless]).isEmpty
+                          && dial(opening, on: false, now: 40) == .no && dial(wireless, on: false, now: 40) == .no,
+                          "a closed picture stays closed for this opening of the mode, on every link and when its offer comes back")
+                    check(policy.update([next]) == [next.sessionKey] && dial(next, on: false, now: 40) == .now,
+                          "the next opening of the mode is dialed again")
+                    policy.passOver(next.sessionKey, offers: [next])
+                    policy.allow(next.sessionKey)
+                    check(dial(next, now: 40) == .now, "a click on the switch opens it in the same opening too")
+                    // Leaving the mode against losing the link: 8 is the network here, 4 the cable.
+                    var modes = SendModes()
+                    var overCable = ReceiverChoice(name: opening.name, link: link, address: "fe80::1", port: DiscoveryProfile.port,
+                                                   credential: .paired(peer), rank: .cable, role: .view, asksNow: true)
+                    let key = overCable.sessionKey
+                    check(!modes.asks(key) && !modes.update([overCable]) && modes.asks(key), "an offer with n asks for the screen")
+                    check(modes.update([]) && modes.asks(key), "an offer that went away is undecided until the links were checked")
+                    modes.checked(linksUp: [8])
+                    check(modes.asks(key) && !modes.update([]), "without its cable the view goes on waiting")
+                    modes.checked(linksUp: [4, 8])
+                    check(modes.asks(key), "the cable alone coming back does not end that")
+                    _ = modes.update([overCable])
+                    _ = modes.update([])
+                    modes.checked(linksUp: [4, 8])
+                    check(!modes.asks(key), "an offer withdrawn while its link stays up means that the mode was left")
+                    _ = modes.update([overCable, opening])
+                    check(!modes.update([opening]) && modes.asks(key), "the offer on another link keeps asking when the cable is pulled")
+                    _ = modes.update([])
+                    modes.checked(linksUp: [4])
+                    check(modes.asks(key), "only the links of the last offers count")
+                    overCable.asksNow = false
+                    check(!modes.update([overCable]) && !modes.asks(key), "an offer without n means that the mode was left")
+                    // A stream this Mac cannot show.
+                    policy.passOver(view.sessionKey, offers: [view, views[0]])
+                    check(policy.update([view, views[0]]).isEmpty && policy.update([view]).isEmpty && dial(view, now: 30) == .no
+                          && dial(lanOffer, now: 30) == .now,
+                          "an offer whose stream this Mac cannot show is not dialed again, its display is")
+                    if let second {
+                        check(policy.update([view, second]) == [view.sessionKey] && dial(view, now: 30) == .now,
+                              "the next offer is dialed, also before the old one has gone")
+                    } else { check(false, "resolve a receiver's next offer") }
+                    policy.passOver(view.sessionKey, offers: [view])
+                    policy.allow(view.sessionKey)
+                    check(dial(view, now: 30) == .now, "the person can have it dialed at any time")
+                    let otherLAN = ReceiverLink(name: "wired2", index: 9, kind: .lan)
+                    let sameAddress = ResolvedReceiver(name: "network-instance", link: otherLAN, address: "fe80::2",
+                                                       advertisement: lanAdvertisement).choice(matching: [peer])
+                    check(Set([cableOffer, lanOffer, wirelessOffer].map(\.endpointKey)).count == 3
+                          && sameAddress?.peerKey == lanOffer.peerKey && sameAddress?.endpointKey != lanOffer.endpointKey,
+                          "names an unanswered path by link and address, apart from the receiver's other endpoints")
                 } else { check(false, "resolve matched wireless LAN fixture offers") }
             } else { check(false, "resolve matched cable and LAN fixture offers") }
         } else { check(false, "parse LAN TXT containing an ignored code") }
@@ -297,6 +497,22 @@ enum ConnectionTests {
             check(overCable.pairingOffer(matching: []) == nil, "never offers pairing on a cable link")
         } else { check(false, "parse a LAN pairing window with tags") }
 
+        // The TLS identity asks for the direction; nonce and HMAC are the same.
+        do {
+            let psk = Data(repeating: 0xff, count: 16)
+            for (role, prefix) in [(SessionRole.display, "p"), (.view, "v")] {
+                let identity = try PSKDerivation.pairedIdentity(psk: psk, role: role)
+                let digits = String(identity.dropFirst())
+                let nonce = Wire.decodeHex(String(digits.prefix(32)))
+                let mac = nonce.map {
+                    HMAC<SHA256>.authenticationCode(for: Data("locachy-extdisplay-identity".utf8) + $0, using: SymmetricKey(data: psk))
+                }
+                check(identity.hasPrefix(prefix) && identity.utf8.count == 65
+                      && mac.map { Wire.hex(Data($0.prefix(16))) } == String(digits.dropFirst(32)),
+                      "a paired \(role) connection identifies itself as \(prefix) + nonce + HMAC")
+            }
+        } catch { check(false, "paired identity: \(error)") }
+
         let lanParameters = SecureTransport.lanParameters(key: Data(count: 16), identity: "fixture", queue: .main)
         let pairingParameters = SecureTransport.pairingParameters()
         for (parameters, name) in [(lanParameters, "LAN"), (pairingParameters, "Pairing")] {
@@ -330,6 +546,31 @@ enum ConnectionTests {
               && SecureTransport.isAuthFailure(tlsStatus: errSSLPeerHandshakeFail),
               "treats transport-level TLS errors as transient cable drops rather than permanent auth failures")
 
+        // End reasons as SecureTransport words them.
+        let pathFailures = [
+            "Receiver connection failed: \(NWError.posix(.ETIMEDOUT)). Check the cable and receiver credential and Local Network permission",
+            "Receiver connection failed: \(NWError.posix(.ECONNREFUSED)). Check the selected interface and stored receiver credential and Local Network permission",
+            "Receiver connection failed: \(NWError.posix(.EHOSTUNREACH)). Check the cable and receiver credential and Local Network permission",
+            "Receiver handshake timed out (10.0s)",
+            "Display session timed out (no peer data for 6.0s)",
+            "Display link lost (cable path unviable)",
+            "Display disconnected (cable: \(NWError.posix(.ECONNRESET)))",
+            "Screen view session timed out (no peer data for 6.0s)",
+            "Screen view link lost (network path unviable)",
+        ]
+        let otherEnds = [
+            "Display disconnected (cable: peer closed)",
+            "Receiver did not send hello or held within 6 seconds",
+            "Timed out waiting for the receiver to close after release",
+            "Receiver ended the session",
+            "Receiver advertisement updated",
+            "Stopped by the Mac",
+            "Receiver did not answer the request to see its screen within 6 seconds",
+        ] + ViewRefusal.allCases.map(\.endReason)
+        check(pathFailures.allSatisfy(ReceiverRouting.isPathFailure)
+              && !otherEnds.contains(where: ReceiverRouting.isPathFailure),
+              "falls back only on transport-level ends: timeouts, unviable paths and POSIX errors such as refused or unreachable")
+
         var backoff = ReconnectBackoff()
         check(backoff.canAttempt("peer-a", now: 100.0), "ReconnectBackoff allows immediate first attempt")
         let d1 = backoff.recordFailure(for: "peer-a", now: 100.0)
@@ -346,6 +587,31 @@ enum ConnectionTests {
         backoff.reset(for: "peer-a")
         check(backoff.canAttempt("peer-a", now: 150.0) && backoff.failureCount(for: "peer-a") == 0,
               "ReconnectBackoff resets immediately on replug or successful connect")
+
+        var marks = UnreachableEndpoints()
+        let lifetime = ReconnectBackoff.maxDelay
+        marks.mark("4/fe80::1", now: 100)
+        check(marks.contains("4/fe80::1", now: 100) && !marks.contains("8/fe80::1", now: 100)
+              && !marks.contains("4/fe80::2", now: 100),
+              "marks one endpoint by link and address, not every path to the receiver")
+        check(UnreachableEndpoints.lifetime == lifetime
+              && marks.contains("4/fe80::1", now: 100 + lifetime - 0.5) && !marks.contains("4/fe80::1", now: 100 + lifetime)
+              && marks.nextExpiry == 100 + lifetime,
+              "an unreachable mark lapses after the longest reconnect backoff")
+        check(!marks.prune(advertised: ["4/fe80::1", "8/fe80::2"], now: 110) && marks.contains("4/fe80::1", now: 110),
+              "keeps a mark while its endpoint stays advertised")
+        check(marks.prune(advertised: ["8/fe80::2"], now: 111) && !marks.contains("4/fe80::1", now: 111) && marks.nextExpiry == nil,
+              "clears a mark when its advertisement goes away, so the endpoint is dialed again when it returns")
+        marks.mark("4/fe80::1", now: 200)
+        check(marks.prune(advertised: ["4/fe80::1"], now: 200 + lifetime) && marks.nextExpiry == nil,
+              "drops a lapsed mark so the better-endpoint move applies again")
+        marks.mark("4/fe80::1", now: 300)
+        marks.mark("8/fe80::2", now: 305)
+        let earliest = marks.nextExpiry
+        marks.removeAll()
+        check(earliest == 300 + lifetime && !marks.contains("4/fe80::1", now: 306)
+              && !marks.contains("8/fe80::2", now: 306) && marks.nextExpiry == nil,
+              "clears every mark when the Thunderbolt or LAN topology changes")
 
         check(ReceiverDisplayName.preferred(
             activeLabel: "LOCachy-alpha-node",
@@ -405,9 +671,25 @@ enum ConnectionTests {
             let dirStatOK = tmpDir.path.withCString { Darwin.lstat($0, &dirSt) == 0 }
             check(statOK && (st.st_mode & 0o777) == 0o600 && dirStatOK && (dirSt.st_mode & 0o777) == 0o700,
                   "PeerStore enforces 0700 directory and 0600 file permissions")
+            // Written by 0.8.x: no showsScreen in the file.
+            let oldFile = try String(contentsOf: storeFile, encoding: .utf8)
+            check(!oldFile.contains("showsScreen") && found?.showsScreen == nil, "loads an older file with the screen switched off")
+            func switchedOn() -> Bool? { PeerStore(fileURL: storeFile).lookup(hostID: "x1yoga-01234567")?.showsScreen }
+            try reloaded.setShowsScreen(true, hostID: "x1yoga-01234567")
+            check(switchedOn() == true, "remembers a receiver's screen switched on")
+            reloaded.touchLastUsed(hostID: "x1yoga-01234567", displayName: "Renamed")
+            try reloaded.save(parsed)
+            check(switchedOn() == true, "keeps the switch when the receiver is used and when it is paired again")
+            try reloaded.setShowsScreen(false, hostID: "x1yoga-01234567")
+            try reloaded.setShowsScreen(true, hostID: "x1yoga-99999999")
+            check(switchedOn() == false && reloaded.all().count == 1, "remembers it switched off, and stores nothing for an unknown receiver")
+            try reloaded.setShowsScreen(true, hostID: "x1yoga-01234567")
             let removed = try reloaded.remove(hostID: "x1yoga-01234567")
             check(removed && reloaded.lookup(hostID: "x1yoga-01234567") == nil,
                   "PeerStore removes stored peers cleanly")
+            try reloaded.save(parsed)
+            check(switchedOn() == nil, "forgetting a receiver forgets its switch")
+            try reloaded.remove(hostID: "x1yoga-01234567")
         } catch {
             check(false, "PeerStore save/reload/remove: \(error)")
         }

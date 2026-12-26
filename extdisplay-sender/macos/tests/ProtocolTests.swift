@@ -47,6 +47,7 @@ enum ProtocolTests {
         panelTests()
         frameTests()
         lobbyTests()
+        viewTests()
         frameWindowTests()
         rememberTests()
         annexBTests()
@@ -142,8 +143,33 @@ enum ProtocolTests {
         expectThrow("rejects protocol version 2") {
             _ = try hello(receiverHello.replacingOccurrences(of: "\"pv\":3", with: "\"pv\":2"))
         }
-        expectThrow("rejects panels wider than 4096") {
-            _ = try hello(receiverHello.replacingOccurrences(of: "\"width\":1920", with: "\"width\":5120"))
+        func sized(_ width: Int, _ height: Int, rate: Int = 60, codec: String = "hevc420") throws -> Panel {
+            try hello(receiverHello
+                .replacingOccurrences(of: "\"width\":1920,\"height\":1200", with: "\"width\":\(width),\"height\":\(height)")
+                .replacingOccurrences(of: "\"displayMaxFrameRate\":60", with: "\"displayMaxFrameRate\":\(rate)")
+                .replacingOccurrences(of: "\"codec\":\"h264\",\"maxWidth\":4096,\"maxHeight\":4096,\"maxFramesPerSecond\":60",
+                                      with: "\"codec\":\"\(codec)\",\"maxWidth\":8192,\"maxHeight\":8192,\"maxFrameRate\":\(rate)"))
+        }
+        do {
+            let widest = try sized(8192, 4608)
+            let tall = try sized(4320, 7680)
+            check(widest.width == 8192 && widest.height == 4608 && tall.height == 7680 && Wire.maxPixels == 8192 * 4608,
+                  "accepts a panel up to 8192 a side and 8192x4608 pixels (EXTDISPLAY_DIM_MAX, EXTDISPLAY_PIXELS_MAX)")
+        } catch {
+            check(false, "accepts a panel up to 8192 a side: \(error)")
+        }
+        for (width, height) in [(8194, 1200), (1920, 8194), (62, 1200), (8192, 4610)] {
+            expectThrow("rejects a \(width)x\(height) panel") { _ = try sized(width, height) }
+        }
+        do {
+            let fast = try sized(1920, 1200, rate: 240), slow = try sized(1920, 1200, rate: 48)
+            check(fast.fps == Panel.virtualDisplayRate && slow.fps == 48,
+                  "sends at most the receiver's displayMaxFrameRate and the virtual display's own rate")
+        } catch {
+            check(false, "reads displayMaxFrameRate up to 240: \(error)")
+        }
+        for rate in [0, 241] {
+            expectThrow("rejects displayMaxFrameRate \(rate)") { _ = try sized(1920, 1200, rate: rate) }
         }
         do {
             // 4096x2304 exceeds H.264 level 5.2 at 60 fps; the rate must drop.
@@ -188,6 +214,49 @@ enum ProtocolTests {
         expectThrow("rejects a control frame above the control limit") {
             try oversized.feed(Data([0, 0, 0x80, 0x00])) { _ in }
         }
+        do {
+            // The way a view reads: the header, then the payload in the parts asked for.
+            var reader = FrameReader(limit: Wire.maxFrame)
+            var pictures: [Data] = []
+            let small = Data([0, 0, 0, 1, 0x40]) + Data(repeating: 7, count: 100_000)
+            let big = Data((0..<(3 * 1024 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+            let stream = try Wire.frame(small) + Wire.frame(big)
+            var at = 0, reads = 0
+            while at < stream.count {
+                let next = min(reader.missing, 256 * 1024)
+                try reader.feed(Data(stream[at..<at + next])) { pictures.append($0) }
+                at += next
+                reads += 1
+            }
+            check(pictures == [small, big] && pictures.allSatisfy { $0.startIndex == 0 } && reader.missing == 4,
+                  "delivers video messages above the control limit complete and with indices from 0")
+            check(reads == 1 + 1 + 1 + 12, "asks for exactly the bytes missing from the header or the payload")
+
+            // One read that is the whole payload is passed on without a copy.
+            let chunk = small
+            var same = false
+            try reader.feed(Data([0, 1, 0x86, 0xa5])) { _ in }
+            try reader.feed(chunk) { payload in
+                same = payload.withUnsafeBytes { a in chunk.withUnsafeBytes { b in a.baseAddress == b.baseAddress } }
+            }
+            check(small.count == 0x186a5 && same, "hands on a payload that arrived in one read as it is")
+
+            // Any other split gives the same messages.
+            var bytewise = FrameReader(limit: Wire.maxFrame)
+            var parts: [Data] = []
+            for byte in try Wire.frame(Data("{}".utf8)) + Wire.frame(Data([1])) { try bytewise.feed(Data([byte])) { parts.append($0) } }
+            check(parts == [Data("{}".utf8), Data([1])], "reassembles messages from single bytes")
+        } catch {
+            check(false, "video framing: \(error)")
+        }
+        var tooLong = FrameReader(limit: Wire.maxFrame)
+        expectThrow("rejects a video message above 8 MiB by its length alone") {
+            try tooLong.feed(Data([0, 0x80, 0, 1])) { _ in }
+        }
+        check(Wire.isControl(Data(#"{"type":"ping"}"#.utf8)) && !Wire.isControl(Data([0, 0, 0, 1, 0x65]))
+              && !Wire.isControl(Data(#"{"cap":1,"snd":2}"#.utf8) + Data([0, 0, 0, 1, 0x65]))
+              && !Wire.isControl(Data([0x7b]) + Data(repeating: 0x20, count: Wire.maxControl)) && !Wire.isControl(Data()),
+              "tells control messages from video as OpenDisplay does, also after a telemetry prefix")
         expectThrow("rejects a NUL byte inside control JSON") {
             _ = try Wire.object(Data([0x7b, 0x00, 0x7d]))
         }
@@ -303,6 +372,96 @@ enum ProtocolTests {
             }
         } catch {
             check(false, "lobby flow: \(error)")
+        }
+    }
+
+    // A view: the TLS identity asked for it, so the receiver speaks first.
+    static func viewTests() {
+        func object(_ json: String) throws -> [String: Any] { try Wire.object(Data(json.utf8)) }
+        let viewing = #"{"type":"viewing"}"#
+        let config = #"{"type":"streamConfig","codec":"hevc","width":1920,"height":1200,"framesPerSecond":120}"#
+        do {
+            var session = ReceiverSession(role: .view)
+            check(session == .asking(held: false) && !session.isActive && !session.keepsAlive
+                  && ReceiverSession(role: .display) == .greeting && ReceiverSession(role: .pairing) == .greeting,
+                  "a view starts by waiting for the receiver's answer")
+            check(!session.send(.request) && !session.send(.release) && !session.send(.rememberName("Mac")),
+                  "sends no lobby command in a view")
+            let granted = try session.receive(object(viewing))
+            check(granted == .viewing && session == .viewing(streaming: false) && session.isActive && !session.keepsAlive,
+                  "viewing opens the session for hello; silence counts only once the stream runs")
+            let welcome = try session.receive(object(#"{"type":"welcome","locachy":1,"extended":true}"#))
+            check(welcome == .viewControl && !session.keepsAlive, "hands welcome to the view side")
+            let started = try session.receive(object(config))
+            check(started == .viewControl && session.keepsAlive, "the first streamConfig starts the keepalive")
+            for json in [#"{"type":"ping","t":1}"#, #"{"type":"screenState","on":false}"#, config] {
+                let event = try session.receive(object(json))
+                check(event == .viewControl && session == .viewing(streaming: true), "passes on \(json) in a view")
+            }
+            let closed = try session.receive(object(#"{"type":"closing"}"#))
+            check(closed == .refused(.closing) && session == .ended, "closing ends a view on purpose")
+            for refusal in ViewRefusal.allCases {
+                if refusal != .closing {
+                    var asked = ReceiverSession(role: .view)
+                    let event = try asked.receive(object(#"{"type":"refused","reason":"\#(refusal.rawValue)"}"#))
+                    check(event == .refused(refusal) && asked == .ended, "ends a view refused with \(refusal.rawValue)")
+                }
+                check(ViewRefusal(endReason: refusal.endReason) == refusal && refusal.words("Desk A").contains("Desk A"),
+                      "recognizes the refusal \(refusal.rawValue) in the reason a view ended with, and names the receiver")
+            }
+            // These leave the view standing: it is dialed again when the screen is offered again.
+            for end in ["Screen view disconnected (cable: peer closed)", "Screen view link lost (network path unviable)",
+                        "Screen view session timed out (no peer data for 6.0s)", "Closed on this Mac"] {
+                check(ViewRefusal(endReason: end) == nil, "does not take \(end) for a decision of the receiver")
+            }
+        } catch {
+            check(false, "view flow: \(error)")
+        }
+        do {
+            // Send mode: held until this Mac is chosen there, however long that takes.
+            var session = ReceiverSession(role: .view)
+            let first = try session.receive(object(#"{"type":"held"}"#))
+            check(first == .held(showing: "") && session == .asking(held: true) && !session.isActive && !session.keepsAlive,
+                  "held keeps a view waiting without a session")
+            let named = try session.receive(object(#"{"type":"held","showing":"Desk B"}"#))
+            check(named == .held(showing: "Desk B") && session == .asking(held: true), "takes the name of the computer that sees the screen")
+            let granted = try session.receive(object(viewing))
+            check(granted == .viewing && session == .viewing(streaming: false), "viewing may follow held at any time")
+            for (json, refusal) in [(#"{"type":"closing"}"#, ViewRefusal.closing), (#"{"type":"refused","reason":"off"}"#, .off)] {
+                var waiting = ReceiverSession.asking(held: true)
+                let event = try waiting.receive(object(json))
+                check(event == .refused(refusal) && waiting == .ended, "ends a held view with \(json)")
+            }
+
+            // The cable's session code in send mode: only to be remembered.
+            var pairing = ReceiverSession(role: .pairing)
+            _ = try pairing.receive(object(#"{"type":"held","showing":""}"#), role: .pairing)
+            let asked = try pairing.receive(object(#"{"type":"remember"}"#), role: .pairing)
+            check(asked == .remember && pairing.send(.rememberName("Mac")), "a computer in send mode can remember this Mac over the cable")
+            for state in [ReceiverSession.greeting, .held(showing: "")] {
+                expectThrow("never becomes a display of a computer in send mode") {
+                    var session = state
+                    _ = try session.receive(object(receiverHello), role: .pairing)
+                }
+            }
+        } catch {
+            check(false, "send mode flow: \(error)")
+        }
+        for json in [#"{"type":"held","showing":1}"#, #"{"type":"held","showing":"A","x":1}"#, #"{"type":"held","by":"A"}"#,
+                     #"{"type":"viewing","x":1}"#, #"{"type":"refused"}"#, #"{"type":"refused","reason":"unknown"}"#,
+                     #"{"type":"refused","reason":"closing"}"#, #"{"type":"closing"}"#,
+                     #"{"type":"refused","reason":1}"#, #"{"type":"refused","reason":"off","name":"A"}"#,
+                     #"{"type":"ping"}"#, receiverHello] {
+            expectThrow("rejects as the answer to a view: \(json.prefix(60))") {
+                var session = ReceiverSession(role: .view)
+                _ = try session.receive(object(json))
+            }
+        }
+        for json in [viewing, #"{"type":"refused","reason":"off"}"#] {
+            expectThrow("rejects \(json) on a display connection") {
+                var session = ReceiverSession(role: .display)
+                _ = try session.receive(object(json))
+            }
         }
     }
 

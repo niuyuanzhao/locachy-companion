@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The window of a view: the picture, the states in words, the size and the
+// person's input. ViewSession decides what is shown and where messages go.
+import AppKit
+import Carbon
+
+final class ViewerWindow: NSWindow, NSWindowDelegate {
+    // Main thread, all of them.
+    var onGeometry: (() -> Void)?       // The pixels, the scale or the refresh rate may have changed.
+    var onVisible: ((Bool) -> Void)?
+    var onMove: ((Movements.Movement) -> Void)?
+    var onInput: (([String: Any]) -> Void)? // Everything else the person does.
+    var onClosed: (() -> Void)?         // By the person.
+    var onConnectAgain: (() -> Void)?
+
+    let surface: ViewerSurface
+    private let picture: PictureView
+    private let overlay = NSStackView()
+    private let message = NSTextField(wrappingLabelWithString: "")
+    private let detail = NSTextField(wrappingLabelWithString: "")
+    private let again = NSButton(title: "Connect again", target: nil, action: nil)
+    private let name: String
+    private let frameKey: String
+    private var keyMonitor: Any?
+    private var layoutObserver: NSObjectProtocol?
+    private var screenObservers: [(NotificationCenter, NSObjectProtocol)] = []
+    private(set) var appeared = false
+    private var asleep = false
+    private var inFullScreen = false // From the start of the change to it until the end of the change back.
+    private var fullScreenKey: String { frameKey + " full screen" }
+
+    private lazy var viewMenu: NSMenuItem = {
+        let menu = NSMenu(title: "View")
+        let capture = NSMenuItem(title: "Capture Pointer", action: #selector(toggleCapture(_:)), keyEquivalent: "c")
+        capture.keyEquivalentModifierMask = [.control, .option, .command]
+        let full = NSMenuItem(title: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
+        full.keyEquivalentModifierMask = [.control, .command]
+        let size = NSMenuItem(title: "Size…", action: #selector(chooseSize(_:)), keyEquivalent: "")
+        for item in [capture, full, size] { item.target = self; menu.addItem(item) }
+        let item = NSMenuItem(title: "View", action: nil, keyEquivalent: "")
+        item.submenu = menu
+        return item
+    }()
+    private lazy var editMenu: NSMenuItem = { // For the selectable text of a state.
+        let menu = NSMenu(title: "Edit")
+        menu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        let item = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
+        item.submenu = menu
+        return item
+    }()
+
+    init(name: String, frameKey: String) throws {
+        surface = try ViewerSurface()
+        picture = PictureView(layer: surface.layer)
+        self.name = name
+        self.frameKey = frameKey
+        super.init(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 800),
+                   styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        isReleasedWhenClosed = false
+        isRestorable = false
+        tabbingMode = .disallowed
+        collectionBehavior = [.fullScreenPrimary]
+        backgroundColor = .black
+        appearance = NSAppearance(named: .darkAqua)
+        delegate = self
+        let content = NSView()
+        buildContent(in: content)
+        if !setFrameUsingName(frameKey) { center() }
+        content.layoutSubtreeIfNeeded() // The first request needs the size before the window is seen.
+        setTitle()
+        observe()
+    }
+
+    private func buildContent(in content: NSView) {
+        contentView = content
+        for (label, size, colour) in [(message, 15, NSColor.white), (detail, 11, .lightGray)] as [(NSTextField, CGFloat, NSColor)] {
+            label.isSelectable = true
+            label.alignment = .center
+            label.font = .systemFont(ofSize: size)
+            label.textColor = colour
+            label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            label.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
+        }
+        again.target = self
+        again.action = #selector(connectAgain(_:))
+        again.keyEquivalent = "\r"
+        overlay.setViews([message, detail, again], in: .center)
+        overlay.orientation = .vertical
+        overlay.spacing = 14
+        overlay.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        overlay.wantsLayer = true
+        overlay.layer?.backgroundColor = .black
+        for view in [picture, overlay] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+            NSLayoutConstraint.activate([
+                view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+                view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+                view.topAnchor.constraint(equalTo: content.topAnchor),
+                view.bottomAnchor.constraint(equalTo: content.bottomAnchor)
+            ])
+        }
+        // The text wraps instead of keeping the window wide: any size can be asked for.
+        for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
+            again.setContentCompressionResistancePriority(.defaultLow, for: axis)
+            overlay.setClippingResistancePriority(.defaultLow + 1, for: axis)
+        }
+        picture.onGeometry = { [weak self] in self?.geometryChanged() }
+        picture.onMove = { [weak self] in self?.onMove?($0) }
+        picture.onInput = { [weak self] in self?.onInput?($0) }
+        picture.onCapture = { [weak self] _ in self?.setTitle() }
+    }
+
+    private func observe() {
+        // Before the application looks at the menus, and also the releases that
+        // AppKit withholds from views while Command is down.
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
+            guard let self, event.window === self, self.takesInput else { return event }
+            if event.type == .keyDown, self.viewMenu.submenu?.performKeyEquivalent(with: event) == true {
+                self.picture.releaseAll() // The combination's modifiers were already sent.
+                return nil
+            }
+            self.picture.key(event)
+            return nil
+        }
+        layoutObserver = NotificationCenter.default.addObserver(
+            forName: NSTextInputContext.keyboardSelectionDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in self?.picture.text = .current() }
+        func on(_ center: NotificationCenter, _ name: Notification.Name, _ body: @escaping () -> Void) {
+            screenObservers.append((center, center.addObserver(forName: name, object: nil, queue: .main) { _ in body() }))
+        }
+        on(.default, NSApplication.didChangeScreenParametersNotification) { [weak self] in self?.geometryChanged() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        on(workspace, NSWorkspace.screensDidSleepNotification) { [weak self] in self?.setAsleep(true) }
+        on(workspace, NSWorkspace.screensDidWakeNotification) { [weak self] in self?.setAsleep(false) }
+    }
+
+    // MARK: - What ViewSession asks for
+
+    // For a click the window comes to the front with the keyboard, and the
+    // first time in full screen if it was closed so. Without one it only comes
+    // to the front, the first time: it takes neither the keyboard nor the
+    // screen from what the person is doing.
+    func appear(byPerson: Bool) {
+        let first = !appeared
+        appeared = true
+        if byPerson {
+            if isMiniaturized { deminiaturize(nil) }
+            makeKeyAndOrderFront(nil)
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            if first, UserDefaults.standard.bool(forKey: fullScreenKey) { toggleFullScreen(nil) }
+        } else if first {
+            orderFrontRegardless()
+        }
+        guard first else { return }
+        visibilityChanged()
+        geometryChanged() // Its screen is certain only now.
+    }
+
+    // Nil: the picture is shown and takes input.
+    func setMessage(_ text: String?, detail reason: String? = nil, canConnectAgain: Bool = false) {
+        message.stringValue = text ?? ""
+        detail.stringValue = reason ?? ""
+        detail.isHidden = reason == nil
+        again.isHidden = !canConnectAgain
+        overlay.isHidden = text == nil
+        picture.takesInput = text == nil
+        if text == nil { makeFirstResponder(picture) }
+    }
+
+    var softwareDecoding = false { didSet { if softwareDecoding != oldValue { setTitle() } } }
+    var capsLockNegotiated: Bool {
+        get { picture.keys.capsLockNegotiated }
+        set { picture.keys.capsLockNegotiated = newValue }
+    }
+    func setMotionNegotiated(_ on: Bool) { picture.canCapture = on }
+    func setCapsLock(_ on: Bool) { picture.setCapsLock(on) }
+    func endInput() { picture.endInput() }
+
+    var request: DisplayRequest {
+        let pixels = picture.pixelSize
+        return DisplayRequest(size: StreamSize(fitting: Int(pixels.width), Int(pixels.height)),
+                              scale: backingScaleFactor, rate: screen?.maximumFramesPerSecond ?? 60)
+    }
+
+    // The size of the stream from now on. The window takes it unless the
+    // person is changing the window right now or it fills the screen.
+    func setStream(_ size: StreamSize, adapt: Bool) {
+        picture.streamSize = size
+        guard adapt, !inLiveResize, !inFullScreen,
+              picture.pixelSize != CGSize(width: size.width, height: size.height) else { return }
+        setPixels(size)
+    }
+
+    // Closed by the application: no onClosed. A window that never appeared may not report its closing.
+    func dismiss() {
+        onClosed = nil
+        close()
+        tearDown()
+    }
+
+    // MARK: - Size
+
+    private func setPixels(_ size: StreamSize) {
+        let content = NSSize(width: Double(size.width) / backingScaleFactor, height: Double(size.height) / backingScaleFactor)
+        var frame = frameRect(forContentRect: NSRect(origin: .zero, size: content))
+        frame.origin = NSPoint(x: self.frame.minX, y: self.frame.maxY - frame.height) // The title bar stays where it is.
+        setFrame(frame, display: true)
+    }
+
+    // AppKit would shrink a window taller than the screen, and with it the
+    // picture. Only the title bar has to stay in reach.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        guard let area = (screen ?? self.screen)?.visibleFrame, !inFullScreen else { return frameRect }
+        var frame = frameRect
+        if frame.maxY > area.maxY { frame.origin.y = area.maxY - frame.height }
+        return frame
+    }
+
+    @objc private func chooseSize(_ sender: Any?) {
+        let current = request.size
+        let width = NSTextField(string: "\(current.width)"), height = NSTextField(string: "\(current.height)")
+        for field in [width, height] {
+            field.alignment = .right
+            field.widthAnchor.constraint(equalToConstant: 72).isActive = true
+        }
+        let row = NSStackView(views: [width, NSTextField(labelWithString: "x"), height, NSTextField(labelWithString: "pixels")])
+        row.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
+        let alert = NSAlert()
+        alert.messageText = "Size of \(name)'s screen"
+        alert.informativeText = "One pixel there is one pixel here. Any even width and height will do."
+        alert.addButton(withTitle: "Use")
+        alert.addButton(withTitle: "Cancel")
+        alert.accessoryView = row
+        alert.window.initialFirstResponder = width
+        alert.beginSheetModal(for: self) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            do {
+                self.setPixels(try StreamSize(typed: width.stringValue, height.stringValue))
+            } catch {
+                let refusal = NSAlert()
+                refusal.messageText = String(describing: error)
+                refusal.beginSheetModal(for: self) { [weak self] _ in self?.chooseSize(nil) }
+            }
+        }
+    }
+
+    // MARK: - Menus
+
+    override func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(toggleCapture(_:)):
+            item.title = picture.captured ? "Release Pointer" : "Capture Pointer"
+            return picture.captured || (takesInput && picture.canCapture)
+        case #selector(NSWindow.toggleFullScreen(_:)):
+            item.title = inFullScreen ? "Exit Full Screen" : "Enter Full Screen"
+            return true
+        case #selector(chooseSize(_:)): return !inFullScreen && attachedSheet == nil
+        default: return super.validateMenuItem(item)
+        }
+    }
+
+    @objc private func toggleCapture(_ sender: Any?) { picture.captured ? picture.release() : picture.capture() }
+    @objc private func connectAgain(_ sender: Any?) { onConnectAgain?() }
+
+    private func setTitle() {
+        let state = [softwareDecoding ? "decoded in software" : nil,
+                     picture.captured ? "press ⌃⌥⌘C to release the pointer" : nil].compactMap { $0 }
+        title = ([name] + state).joined(separator: " — ")
+    }
+
+    // MARK: - Window events
+
+    private var takesInput: Bool { picture.takesInput && isKeyWindow && attachedSheet == nil }
+
+    private func geometryChanged() {
+        surface.resize(picture.pixelSize, scale: backingScaleFactor)
+        onGeometry?()
+    }
+
+    private func setAsleep(_ on: Bool) { asleep = on; visibilityChanged() }
+    func visibilityChanged() {
+        let visible = occlusionState.contains(.visible) && !asleep
+        surface.setVisible(visible)
+        onVisible?(visible)
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) { visibilityChanged() }
+    func windowDidChangeScreen(_ notification: Notification) { geometryChanged() }
+    func windowDidEndLiveResize(_ notification: Notification) { geometryChanged() }
+    // Full screen is AppKit's own: the whole screen, on a Mac with a camera
+    // housing the part below it, so that no pixel of the stream is behind the
+    // camera. What the view really gets is what is asked for.
+    func windowWillEnterFullScreen(_ notification: Notification) { inFullScreen = true }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { inFullScreen = false }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        UserDefaults.standard.set(true, forKey: fullScreenKey)
+        geometryChanged()
+    }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        inFullScreen = false
+        UserDefaults.standard.set(false, forKey: fullScreenKey)
+        geometryChanged()
+    }
+    func windowDidMove(_ notification: Notification) { keepFrame() }
+    func windowDidResize(_ notification: Notification) { keepFrame() }
+    private func keepFrame() { if !inFullScreen { saveFrame(usingName: frameKey) } }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        picture.focused(true)
+        guard let menu = NSApplication.shared.mainMenu else { return }
+        for item in [editMenu, viewMenu] where item.menu == nil { menu.addItem(item) }
+    }
+    func windowDidResignKey(_ notification: Notification) {
+        picture.focused(false)
+        removeMenus()
+    }
+    private func removeMenus() { for item in [editMenu, viewMenu] { item.menu?.removeItem(item) } }
+    // A sheet takes the keyboard without the window losing its focus.
+    func windowWillBeginSheet(_ notification: Notification) { picture.release(); picture.releaseAll() }
+
+    func windowWillClose(_ notification: Notification) {
+        tearDown()
+        let closed = onClosed
+        onClosed = nil
+        closed?()
+    }
+
+    private func tearDown() {
+        guard let keyMonitor else { return } // Done already.
+        NSEvent.removeMonitor(keyMonitor)
+        self.keyMonitor = nil
+        picture.focused(false)
+        removeMenus()
+        if appeared { UserDefaults.standard.set(inFullScreen, forKey: fullScreenKey) } // For the next opening by a click.
+        if let layoutObserver { NotificationCenter.default.removeObserver(layoutObserver) }
+        for (center, observer) in screenObservers { center.removeObserver(observer) }
+        screenObservers = []
+        delegate = nil // The end of full screen that follows is not the person's wish for the next time.
+    }
+}
+
+// The view under the pointer. It draws nothing itself: ViewerSurface owns the layer.
+private final class PictureView: NSView {
+    var onGeometry: (() -> Void)?
+    var onMove: ((Movements.Movement) -> Void)?
+    var onInput: (([String: Any]) -> Void)?
+    var onCapture: ((Bool) -> Void)?
+    var streamSize: StreamSize? { didSet { window?.invalidateCursorRects(for: self) } }
+    var takesInput = false {
+        didSet {
+            guard takesInput != oldValue else { return }
+            if takesInput {
+                // It may have been pressed while there was no picture to press it for.
+                shownCapsLock = NSEvent.modifierFlags.contains(.capsLock)
+                if let remoteCapsLock { setCapsLock(remoteCapsLock) }
+            } else { release(); releaseAll() }
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+    var canCapture = false
+    private(set) var captured = false
+    var keys = WireKeys()
+    var text = KeyText.current()
+
+    private var buttons = Set<Int>()
+    private var position = CGPoint(x: 0.5, y: 0.5) // The last one sent, 0..1.
+    // Caps Lock: the other end's state, and this Mac's light, which follows it while the window has the focus.
+    private let capsLock = SystemCapsLockAuthority()
+    private var remoteCapsLock: Bool?
+    private var shownCapsLock = false, ownCapsLock: Bool?
+
+    private static let noCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }, hotSpot: .zero)
+
+    init(layer: CALayer) {
+        super.init(frame: .zero)
+        hosted = layer
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+        layerContentsPlacement = .topLeft
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved], owner: self))
+    }
+    required init?(coder: NSCoder) { nil }
+
+    private var hosted: CALayer!
+    override func makeBackingLayer() -> CALayer { hosted }
+    override var isOpaque: Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+
+    // Whole pixels: the view fills the window's content, which starts on one.
+    var pixelSize: CGSize {
+        let size = convertToBacking(bounds).size
+        return CGSize(width: size.width.rounded(), height: size.height.rounded())
+    }
+
+    override func setFrameSize(_ size: NSSize) {
+        super.setFrameSize(size)
+        onGeometry?()
+    }
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        onGeometry?()
+    }
+
+    // MARK: - Pointer
+
+    // The stream has its own pointer.
+    override func resetCursorRects() {
+        if takesInput { addCursorRect(shown, cursor: Self.noCursor) }
+    }
+
+    // The part of the picture that is in the view, in points.
+    private var shown: NSRect {
+        guard let streamSize else { return .zero }
+        let size = convertFromBacking(NSSize(width: streamSize.width, height: streamSize.height))
+        return NSRect(x: 0, y: bounds.height - size.height, width: size.width, height: size.height).intersection(bounds)
+    }
+
+    // Nil outside the picture, except while a button that went down in it is held.
+    private func track(_ event: NSEvent) -> CGPoint? {
+        guard takesInput, let streamSize else { return nil }
+        if captured { return position }
+        let point = convert(event.locationInWindow, from: nil)
+        let pixel = convertToBacking(NSPoint(x: point.x, y: bounds.height - point.y))
+        guard let found = WirePointer.normalized(pixel, in: streamSize, clamped: !buttons.isEmpty) else { return nil }
+        position = found
+        return found
+    }
+
+    private func moved(_ event: NSEvent) {
+        guard let point = track(event) else { return }
+        if captured {
+            let delta = WirePointer.motion(event)
+            if delta != .zero { onMove?(.motion(delta)) }
+        } else {
+            onMove?(.pointer(point))
+        }
+    }
+
+    private func button(_ event: NSEvent, down: Bool) {
+        guard let code = WirePointer.button(event.buttonNumber), down != buttons.contains(code),
+              let point = track(event) else { return }
+        if down { buttons.insert(code) } else { buttons.remove(code) }
+        onInput?(["type": "button", "button": code, "state": down ? 1 : 0, "x": point.x, "y": point.y])
+    }
+
+    override func mouseMoved(with event: NSEvent) { moved(event) }
+    override func mouseDragged(with event: NSEvent) { moved(event) }
+    override func rightMouseDragged(with event: NSEvent) { moved(event) }
+    override func otherMouseDragged(with event: NSEvent) { moved(event) }
+    override func mouseDown(with event: NSEvent) { button(event, down: true) }
+    override func mouseUp(with event: NSEvent) { button(event, down: false) }
+    override func rightMouseDown(with event: NSEvent) { button(event, down: true) }
+    override func rightMouseUp(with event: NSEvent) { button(event, down: false) }
+    override func otherMouseDown(with event: NSEvent) { button(event, down: true) }
+    override func otherMouseUp(with event: NSEvent) { button(event, down: false) }
+    override func scrollWheel(with event: NSEvent) {
+        guard window?.isKeyWindow == true, track(event) != nil else { return }
+        for message in WirePointer.scroll(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
+                                          precise: event.hasPreciseScrollingDeltas,
+                                          phase: event.phase, momentum: event.momentumPhase) { onInput?(message) }
+    }
+
+    // For games: the pointer stays where it is and only its movement is sent.
+    func capture() {
+        guard canCapture, takesInput, !captured, let window else { return }
+        // It was over the menu: put it over the picture, where its clicks belong.
+        let centre = window.convertPoint(toScreen: convert(NSPoint(x: shown.midX, y: shown.midY), to: nil))
+        // Quartz counts down from the top of the first screen.
+        CGWarpMouseCursorPosition(CGPoint(x: centre.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - centre.y))
+        CGAssociateMouseAndMouseCursorPosition(0)
+        NSCursor.hide()
+        // A merged event carries the unaccelerated movement of its last part only.
+        NSEvent.isMouseCoalescingEnabled = false
+        captured = true
+        onCapture?(true)
+    }
+
+    func release() {
+        guard captured else { return }
+        captured = false
+        CGAssociateMouseAndMouseCursorPosition(1)
+        NSCursor.unhide()
+        NSEvent.isMouseCoalescingEnabled = true
+        onCapture?(false)
+    }
+
+    // MARK: - Keyboard
+
+    // Keys come through `key` while the picture is shown. One still held when
+    // the connection breaks must not beep on until the next one is there.
+    override func keyDown(with event: NSEvent) { if !event.isARepeat { super.keyDown(with: event) } }
+
+    func key(_ event: NSEvent) {
+        let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue)), code = CGKeyCode(event.keyCode)
+        var messages: [[String: Any]] = []
+        switch event.type {
+        case .flagsChanged where Int(code) == kVK_CapsLock:
+            // Setting this Mac's light arrives here too; only the person's press changes what is shown.
+            let on = event.modifierFlags.contains(.capsLock)
+            guard on != shownCapsLock else { return }
+            shownCapsLock = on
+            messages = keys.capsLock(flags: flags, text: text)
+        case .flagsChanged: messages = keys.modifier(code, flags: flags, text: text)
+        case .keyDown where event.isARepeat: return
+        default:
+            let type = event.cgEvent?.getIntegerValueField(.keyboardEventKeyboardType) ?? Int64(LMGetKbdType())
+            let iso = KBGetLayoutType(Int16(truncatingIfNeeded: type)) == PhysicalKeyboardLayoutType(kKeyboardISO)
+            messages = keys.key(code, down: event.type == .keyDown, flags: flags, iso: iso, text: text)
+        }
+        for message in messages { onInput?(message) }
+    }
+
+    func releaseAll() {
+        guard !keys.isEmpty || !buttons.isEmpty else { return }
+        keys.releaseAll()
+        buttons.removeAll()
+        onInput?(["type": "cancel", "scope": "all"])
+    }
+
+    func focused(_ on: Bool) {
+        if on {
+            text = .current()
+            shownCapsLock = NSEvent.modifierFlags.contains(.capsLock)
+            ownCapsLock = shownCapsLock
+            if let remoteCapsLock { setCapsLock(remoteCapsLock) }
+        } else {
+            release()
+            releaseAll()
+            returnCapsLock()
+            ownCapsLock = nil
+        }
+    }
+
+    // The view has ended, also because the app quits: the window may keep the
+    // focus, but this Mac's light is its own again.
+    func endInput() {
+        release()
+        releaseAll()
+        returnCapsLock()
+        remoteCapsLock = nil
+    }
+
+    private func returnCapsLock() {
+        guard let ownCapsLock, ownCapsLock != shownCapsLock else { return }
+        shownCapsLock = ownCapsLock
+        _ = capsLock.setState(ownCapsLock)
+    }
+
+    // The other end owns Caps Lock, as it does towards a LOCachy receiver.
+    func setCapsLock(_ on: Bool) {
+        remoteCapsLock = on
+        guard ownCapsLock != nil, on != shownCapsLock else { return }
+        shownCapsLock = on
+        _ = capsLock.setState(on)
+    }
+}

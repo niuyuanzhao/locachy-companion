@@ -167,6 +167,16 @@ xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos
     "$HERE/tests/ProtocolTests.swift" -o "$OUT/tests/protocol-tests"
 "$OUT/tests/protocol-tests"
 
+rm -f "$OUT/tests/viewer-tests"
+xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
+    -sdk "$(xcrun --sdk macosx --show-sdk-path)" -framework AppKit -framework Carbon \
+    "$HERE/sources/Wire.swift" "$HERE/sources/PairingCode.swift" "$HERE/sources/PairingWire.swift" \
+    "$HERE/sources/HidHelperProtocol.swift" "$HERE/sources/KeyMap.swift" \
+    "$HERE/sources/VirtualKeyboardClient.swift" "$HERE/sources/Input.swift" \
+    "$HERE/sources/ViewerCore.swift" "$HERE/sources/ViewerInput.swift" \
+    "$HERE/tests/ViewerTests.swift" -o "$OUT/tests/viewer-tests"
+"$OUT/tests/viewer-tests"
+
 rm -f "$OUT/tests/hid-tests"
 xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
     -sdk "$(xcrun --sdk macosx --show-sdk-path)" -framework Foundation \

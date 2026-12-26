@@ -1,0 +1,430 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Pure tests for a view of another computer: sizes and their pacing, the
+// messages, access units, acknowledgements, keys, scrolling and colour. No
+// window, GPU, decoder or connection is made, and no event is posted.
+import AppKit
+import CoreGraphics
+import Foundation
+import simd
+
+@main
+enum ViewerTests {
+    static var failures = 0
+
+    static func check(_ condition: Bool, _ name: String) {
+        print("\(condition ? "PASS" : "FAIL"): \(name)")
+        if !condition { failures += 1 }
+    }
+
+    static func throwing(_ body: () throws -> Void) -> Bool {
+        do { try body(); return false } catch { return true }
+    }
+
+    static func main() {
+        sizeTests()
+        pacingTests()
+        messageTests()
+        accessUnitTests()
+        ledgerTests()
+        keyTests()
+        pointerTests()
+        movementTests()
+        colourTests()
+        if failures == 0 {
+            print("PASS: all viewer tests")
+            exit(0)
+        }
+        print("FAIL: \(failures) viewer test(s)")
+        exit(1)
+    }
+
+    // MARK: - Sizes
+
+    static func sizeTests() {
+        let odd = StreamSize(fitting: 1367, 769)
+        check(odd.width == 1366 && odd.height == 768, "rounds an odd window down to even sides")
+        let small = StreamSize(fitting: 10, 0)
+        check(small.width == 64 && small.height == 64, "never asks for less than 64 pixels a side")
+        let large = StreamSize(fitting: 9000, 9000)
+        check(large.width == 8192 && large.height == 4608 && large.width * large.height <= Wire.maxPixels,
+              "keeps a huge window within the side and pixel limits")
+        let tall = StreamSize(fitting: 1000, 8192)
+        check(tall.width == 1000 && tall.height == 8192, "any aspect ratio is allowed")
+        check((try? StreamSize(typed: " 3440", "1440 ")) == StreamSize(fitting: 3440, 1440), "accepts a typed size exactly")
+        for (width, height, why) in [("1367", "768", "an odd width"), ("0", "768", "zero"), ("8194", "768", "too wide a size"),
+                                     ("8192", "8192", "too many pixels"), ("12a", "768", "text")] {
+            check(throwing { _ = try StreamSize(typed: width, height) }, "refuses \(why) instead of changing it")
+        }
+    }
+
+    static func request(_ width: Int, _ height: Int = 800, scale: Double = 2, rate: Int = 120) -> DisplayRequest {
+        DisplayRequest(size: StreamSize(fitting: width, height), scale: scale, rate: rate)
+    }
+
+    static func pacingTests() {
+        var pacer = RequestPacer()
+        check(pacer.want(request(1000)) == nil, "nothing is asked for before hello")
+        pacer.hello(request(1000))
+        check(pacer.want(request(1200)) == nil && pacer.want(request(1400)) == nil && pacer.waiting == request(1400),
+              "while hello is unanswered only the newest size waits")
+        pacer.negotiated = true
+        check(pacer.answered(request(1000).size) == request(1400), "the first streamConfig lets the newest size go")
+        check(pacer.want(request(1500)) == nil && pacer.want(request(1600)) == nil, "one request at a time")
+        check(pacer.answered(request(1400).size) == request(1600) && pacer.waiting == nil, "the sizes in between are never sent")
+        check(pacer.answered(request(1600).size) == nil && !pacer.unanswered, "nothing more to ask once the window rests")
+        check(pacer.want(request(1600)) == nil && pacer.satisfied(request(1600)), "the same size is not asked for twice")
+        check(pacer.want(request(1600, scale: 1)) == request(1600, scale: 1), "another scale at the same size is a new request")
+        _ = pacer.answered(request(1600).size)
+        check(pacer.want(request(1600, scale: 1, rate: 60)) == request(1600, scale: 1, rate: 60), "another refresh rate too")
+        _ = pacer.answered(request(1600).size)
+
+        // Dragged away and back before the answer: what was asked for is what is wanted.
+        _ = pacer.want(request(2000))
+        _ = pacer.want(request(2200))
+        _ = pacer.want(request(2000))
+        check(pacer.answered(request(2000).size) == nil && pacer.waiting == nil, "a size that came back to the asked one is not sent again")
+
+        // The sender's limit: the window takes the granted size, which asks nothing new.
+        _ = pacer.want(request(8000, 4000))
+        check(pacer.answered(StreamSize(fitting: 4096, 2048)) == nil && pacer.want(request(4096, 2048)) == nil,
+              "a smaller size than asked is taken without asking again")
+
+        var old = RequestPacer()
+        old.hello(request(1000))
+        _ = old.want(request(1200))
+        check(old.answered(request(1000).size) == nil && old.want(request(1300)) == nil && !old.satisfied(request(1300)),
+              "without displayConfig in welcome no size is ever asked for")
+        let bounds = DisplayRequest(size: request(1000).size, scale: 5, rate: 0)
+        check(bounds.scale == 4 && bounds.rate == 1 && request(1000, rate: 360).rate == 240, "scale and rate stay in the range of hello")
+    }
+
+    // MARK: - Messages
+
+    static func messageTests() {
+        let hello = ViewerProfile.hello(request(3024, 1890), videoCaps: ["hevc444", "h264"], host: "Test Mac")
+        do {
+            let decoded = try Wire.object(Wire.json(hello))
+            check(decoded["type"] as? String == "hello" && decoded["pv"] as? Int == 3 && decoded["locachy"] as? Int == 1
+                  && decoded["extendedOnly"] as? Bool == true && decoded["frameAck"] as? Bool == true
+                  && decoded["displayConfig"] as? Bool == true && decoded["pixelsWide"] as? Int == 3024
+                  && decoded["pixelsHigh"] as? Int == 1890 && decoded["scale"] as? Double == 2
+                  && decoded["displayMaxFrameRate"] as? Int == 120, "hello carries the window's pixels, scale and refresh rate")
+            let caps = decoded["videoCaps"] as? [[String: Any]] ?? []
+            check(caps.compactMap { $0["codec"] as? String } == ["hevc444", "h264"] && caps.allSatisfy { $0["maxFrameRate"] as? Int == 120 },
+                  "hello offers exactly the codecs this Mac decodes")
+            check(Set(decoded["input"] as? [String] ?? []) == Set(Wire.capabilities + ["capsLock", "screenState", "motion"]),
+                  "hello offers every input name of a view")
+            check(try Panel(hello: decoded).frameAck, "the hello is one a display would send")
+        } catch { check(false, "hello: \(error)") }
+
+        let config = request(1280, 720, scale: 1, rate: 60).message
+        check(config.count == 5 && config["type"] as? String == "displayConfig" && config["pixelsWide"] as? Int == 1280
+              && config["pixelsHigh"] as? Int == 720 && config["scale"] as? Double == 1
+              && config["displayMaxFrameRate"] as? Int == 60, "displayConfig has the documented fields and no other")
+
+        do {
+            let profile = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "displayConfig": true,
+                                                      "input": Wire.capabilities + ["motion"]])
+            check(profile.displayConfig && profile.input.contains("motion") && !profile.input.contains("capsLock"),
+                  "welcome tells what both ends have")
+            let older = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities])
+            check(!older.displayConfig, "displayConfig is off without its field")
+        } catch { check(false, "welcome: \(error)") }
+        check(throwing { _ = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": ["key"]]) },
+              "refuses a welcome without the required input")
+
+        let gaming = ViewUnavailable(rawValue: "gaming")?.words("Den")
+        check([ViewState.connecting, .held(""), .held("Desk B"), .waiting, .ended("")].allSatisfy { !$0.works }
+              && ViewState.showing.works && ViewState.locked.works,
+              "only a picture or a locked screen clears the backoff and the reason, held does not")
+        check(ViewState.held("Desk B").isElsewhere && !ViewState.held("").isElsewhere && !ViewState.waiting.isElsewhere,
+              "a window goes only when another computer is named that sees the screen")
+        check(ViewState(heldFor: "This Mac", thisMac: "This Mac") == .held("") && ViewState(heldFor: "Desk B", thisMac: "This Mac") == .held("Desk B"),
+              "a receiver that has not noticed the broken link yet names this Mac, which is not another computer")
+        check([ViewState.connecting, .held(""), .waiting].allSatisfy { $0.words(reason: gaming) == gaming }
+              && ViewState.showing.words(reason: gaming) != gaming && ViewState.held("Desk B").words(reason: gaming) == "showing its screen on Desk B",
+              "the menu goes on giving the reason through the next tries")
+        check(ViewState.held("").words(reason: nil) == "waiting to be chosen there"
+              && ViewState.connecting.words(reason: nil) == "connecting to its screen…",
+              "held without a name says that this Mac waits to be chosen, not that another computer has the screen")
+        check(ViewUnavailable(rawValue: "gaming")?.words("Den") == "Den is running a gaming session on its own screens."
+              && ViewUnavailable(rawValue: "stopped")?.words("Den") == "Den's desktop ended or could not start."
+              && ViewUnavailable(rawValue: "later") == nil, "says why there is no desktop, for the reasons it knows")
+
+        let stream: [String: Any] = ["type": "streamConfig", "codec": "hevc", "width": 1920, "height": 1200, "framesPerSecond": 120]
+        do {
+            let parsed = try StreamConfig(stream)
+            check(parsed.codec == .hevc && parsed.size == StreamSize(fitting: 1920, 1200) && parsed.rate == 120, "reads streamConfig")
+        } catch { check(false, "streamConfig: \(error)") }
+        for (field, value) in [("codec", "av1"), ("width", 1921), ("height", 0), ("framesPerSecond", 241)] as [(String, Any)] {
+            check(throwing { _ = try StreamConfig(stream.merging([field: value]) { $1 }) }, "refuses streamConfig with \(field) \(value)")
+        }
+    }
+
+    // MARK: - Access units
+
+    static func annexB(_ units: [[UInt8]], start: [UInt8] = AnnexB.start) -> Data {
+        units.reduce(into: Data()) { $0.append(contentsOf: start + $1) }
+    }
+
+    static func accessUnitTests() {
+        let sps: [UInt8] = [0x67, 0x64, 0, 0x33], pps: [UInt8] = [0x68, 0xee, 0x3c], idr: [UInt8] = [0x65, 0x88, 0, 0, 3, 1, 0x80]
+        let key = AccessUnit(annexB([[0x09, 0x10], sps, pps, idr]), codec: .h264)
+        check(key?.parameterSets == [Data(sps), Data(pps)] && key?.keyframe == true, "takes H.264 parameter sets out of a keyframe")
+        check(key?.sample == Data([0, 0, 0, 7] + idr), "gives every other unit its four-byte length and drops the delimiter")
+        let delta = AccessUnit(annexB([[0x41, 0x9a, 1], [0x41, 0x9b, 2, 3]]), codec: .h264)
+        check(delta?.keyframe == false && delta?.parameterSets.isEmpty == true
+              && delta?.sample == Data([0, 0, 0, 3, 0x41, 0x9a, 1, 0, 0, 0, 4, 0x41, 0x9b, 2, 3]), "keeps every slice of a picture")
+
+        let vps: [UInt8] = [0x40, 1, 0x0c], hsps: [UInt8] = [0x42, 1, 1], hpps: [UInt8] = [0x44, 1, 0xc1], cra: [UInt8] = [0x2a, 1, 0xaf]
+        let hevc = AccessUnit(annexB([vps, hsps, hpps, cra]), codec: .hevc)
+        check(hevc?.parameterSets == [Data(vps), Data(hsps), Data(hpps)] && hevc?.keyframe == true && hevc?.sample == Data([0, 0, 0, 3] + cra),
+              "reads HEVC parameter sets and a random access picture")
+        check(AccessUnit(annexB([[0x02, 1, 0xd0]]), codec: .hevc)?.keyframe == false, "an HEVC trailing picture is no keyframe")
+
+        check(AccessUnit(annexB([sps, pps, idr], start: [0, 0, 1]), codec: .h264) == AccessUnit(annexB([sps, pps, idr]), codec: .h264),
+              "three-byte start codes give the same units")
+        check(AccessUnit(Data(#"{"cap":1,"snd":2}"#.utf8) + annexB([idr]), codec: .h264)?.keyframe == true,
+              "skips a telemetry prefix before the first start code")
+        // A slice of a bigger buffer has indices that do not start at 0.
+        let slice = (Data([9, 9, 9]) + annexB([sps, idr])).dropFirst(3)
+        check(AccessUnit(slice, codec: .h264)?.parameterSets == [Data(sps)], "reads a payload that is a slice")
+        for (payload, why) in [(Data(), "nothing"), (Data([1, 2, 3, 4, 5]), "no start code"), (Data(AnnexB.start), "an empty unit"),
+                               (Data([7]) + annexB([idr]), "bytes before the start code that are no prefix"),
+                               (annexB([sps, pps]), "parameter sets without a picture")] {
+            check(AccessUnit(payload, codec: .h264) == nil, "refuses \(why)")
+        }
+        check(AccessUnit.isSound(Data("LAU1".utf8) + Data(count: 8)) && !AccessUnit.isSound(annexB([idr])), "tells sound from pictures")
+    }
+
+    // MARK: - Acknowledgements
+
+    static func ledgerTests() {
+        var ledger = FrameLedger()
+        let first = ledger.receive(), second = ledger.receive()
+        check(ledger.drop(second) == 0, "a picture dropped early waits for the one before it")
+        check(ledger.present(first) == 2, "and is acknowledged together with it")
+        check(ledger.present(first) == 0 && ledger.drop(second) == 0, "a message is never acknowledged twice")
+        let third = ledger.receive(), fourth = ledger.receive()
+        check(ledger.present(fourth) == 2 && ledger.present(third) == 0, "a presented picture settles the one it replaced")
+        check(ledger.drop(ledger.receive()) == 1, "a picture that did not decode is acknowledged at once")
+        check(ledger.resume() == 0, "a window that was not hidden releases nothing")
+        // Hidden: one picture was on its way to the screen, one more comes in and is dropped.
+        let shown = ledger.receive()
+        ledger.pause()
+        let last = ledger.receive()
+        check(ledger.present(shown) == 0 && ledger.drop(last) == 0 && ledger.received - ledger.acknowledged == Wire.frameWindow,
+              "a hidden window holds the acknowledgements back, which closes the sender's frame window")
+        check(ledger.resume() == 2 && ledger.resume() == 0, "and gives them all once it is seen again")
+        ledger.pause()
+        let lost = ledger.receive()
+        check(ledger.resume() == 1 && ledger.present(lost) == 0, "also for a picture nothing was reported about")
+        check(ledger.present(last) == 0 && ledger.present(lost + 1) == 0 && ledger.acknowledged == ledger.received,
+              "late and unknown reports change nothing")
+
+        // Whatever happens to each picture, the count and the window hold.
+        var random = SystemRandomNumberGenerator()
+        var run = FrameLedger(), sent = 0, held = true
+        for _ in 0..<2000 {
+            let one = run.receive(), two = run.receive()
+            for id in Bool.random(using: &random) ? [one, two] : [two, one] {
+                if Int.random(in: 0..<8, using: &random) == 0 { run.pause() }
+                sent += Bool.random(using: &random) ? run.drop(id) : run.present(id)
+            }
+            sent += run.resume()
+            held = held && sent == run.received
+        }
+        check(held, "exactly one acknowledgement for every message in every order")
+    }
+
+    // MARK: - Keyboard
+
+    static let usCodes: [CGKeyCode] = [18, 19, 20, 21, 23, 22, 26, 28, 25, 29, 27, 24, 12, 13, 14, 15, 17, 16, 32, 34, 31, 35, 33, 30,
+                                       0, 1, 2, 3, 5, 4, 38, 40, 37, 41, 39, 42, 6, 7, 8, 9, 11, 45, 46, 43, 47, 44, 50, 49]
+    static let usPlain = Array("1234567890-=qwertyuiop[]asdfghjkl;'\\zxcvbnm,./` ")
+    static let usShifted = Array("!@#$%^&*()_+QWERTYUIOP{}ASDFGHJKL:\"|ZXCVBNM<>?~ ")
+    static let us = KeyText { code, shift, option in
+        if code == 123 { return "\u{1c}" } // Left arrow: a control character.
+        guard !option, let index = usCodes.firstIndex(of: code) else { return nil }
+        return String((shift ? usShifted : usPlain)[index])
+    }
+    // Like a German layout: @ is there only with Option.
+    static let german = KeyText { code, shift, option in
+        if option { return code == 37 ? "@" : nil }
+        guard let index = usCodes.firstIndex(of: code) else { return nil }
+        let text = String((shift ? usShifted : usPlain)[index])
+        return text == "@" ? "\"" : text
+    }
+
+    static func flags(_ semantic: CGEventFlags, _ device: UInt64 = 0) -> CGEventFlags { semantic.union(CGEventFlags(rawValue: device)) }
+
+    static func matches(_ messages: [[String: Any]], code: Int, keysym: Int, modifiers: Int, state: Int, locks: Int = 0) -> Bool {
+        guard messages.count == 1, let message = messages.first else { return false }
+        return message["type"] as? String == "key" && message["code"] as? Int == code && message["keysym"] as? Int == keysym
+            && message["modifiers"] as? Int == modifiers && message["state"] as? Int == state && message["locks"] as? Int == locks
+            && message["mapping"] as? String == "logical" && (message["device"] as? Int ?? 0) >= 1
+    }
+
+    static func keyTests() {
+        check((0...127).allSatisfy { mac in
+            guard let code = WireKeys.code(CGKeyCode(mac), iso: false) else { return true }
+            return KeyMap.macKeyCode(forEvdev: code) == CGKeyCode(mac)
+        }, "every key goes back to itself through the table of the other direction")
+        check(WireKeys.code(0, iso: false) == 30 && WireKeys.code(50, iso: false) == 41 && WireKeys.code(36, iso: false) == 28
+              && WireKeys.code(126, iso: false) == 103, "maps letters, Grave, Return and arrows")
+        check(WireKeys.code(10, iso: true) == 41 && WireKeys.code(50, iso: true) == 86, "undoes the swapped keys of an ISO keyboard")
+        check(WireKeys.code(104, iso: false) == 122 && WireKeys.code(102, iso: false) == 123, "sends Kana and Eisu as an Apple keyboard does")
+        check(WireKeys.code(63, iso: false) == nil, "keeps Fn on the Mac")
+        check(!us.rightOptionIsAltGr && german.rightOptionIsAltGr, "finds out whether the layout needs AltGr")
+
+        var keys = WireKeys()
+        keys.capsLockNegotiated = true
+        check(matches(keys.key(0, down: true, flags: [], iso: false, text: us), code: 30, keysym: 0x61, modifiers: 0, state: 1), "types a")
+        check(keys.key(0, down: true, flags: [], iso: false, text: us).isEmpty, "a repeated press is not sent")
+        check(matches(keys.key(0, down: false, flags: .maskShift, iso: false, text: us), code: 30, keysym: 0x61, modifiers: 1, state: 0),
+              "a release keeps the keysym of its press")
+        check(keys.key(0, down: false, flags: [], iso: false, text: us).isEmpty, "a release without a press is not sent")
+        check(matches(keys.key(0, down: true, flags: .maskShift, iso: false, text: us), code: 30, keysym: 0x41, modifiers: 1, state: 1),
+              "Shift gives the shifted keysym")
+        check(matches(keys.key(8, down: true, flags: .maskControl, iso: false, text: us), code: 46, keysym: 0x63, modifiers: 2, state: 1),
+              "Control leaves the letter as it is")
+        check(matches(keys.key(123, down: true, flags: [], iso: false, text: us), code: 105, keysym: 0, modifiers: 0, state: 1),
+              "a key without a character goes by its position")
+
+        let command = flags(.maskCommand, 0x8)
+        check(matches(keys.modifier(55, flags: command, text: us), code: 125, keysym: 0, modifiers: 8, state: 1),
+              "Command is the Super key, with the modifiers after the press")
+        check(keys.modifier(55, flags: command, text: us).isEmpty, "a modifier is pressed once")
+        check(matches(keys.modifier(55, flags: [], text: us), code: 125, keysym: 0, modifiers: 0, state: 0), "and released")
+        _ = keys.modifier(56, flags: flags(.maskShift, 0x2), text: us)
+        _ = keys.modifier(60, flags: flags(.maskShift, 0x6), text: us)
+        check(matches(keys.modifier(56, flags: flags(.maskShift, 0x4), text: us), code: 42, keysym: 0, modifiers: 1, state: 0),
+              "releasing one Shift leaves the other one held")
+
+        check(matches(keys.modifier(61, flags: flags(.maskAlternate, 0x40), text: us), code: 100, keysym: 0, modifiers: 4, state: 1),
+              "the right Option is Alt where the layout needs no AltGr")
+        check(WireKeys.modifiers(flags(.maskAlternate, 0x40), altGr: true) == 16 && WireKeys.modifiers(flags(.maskAlternate, 0x20), altGr: true) == 4
+              && WireKeys.modifiers(flags(.maskAlternate, 0x60), altGr: true) == 20, "and AltGr, apart from the left one, where it does")
+        check(matches(keys.key(37, down: true, flags: flags(.maskAlternate, 0x40), iso: false, text: german), code: 38, keysym: 0x40,
+                      modifiers: 16, state: 1), "types a character of the third level")
+        check(!keys.isEmpty, "knows what is held")
+        keys.releaseAll()
+        check(keys.isEmpty && keys.key(37, down: false, flags: [], iso: false, text: german).isEmpty, "after a cancel no release follows")
+
+        // Caps Lock: the other end's when negotiated, else a key with its lock bits.
+        let toggle = keys.capsLock(flags: .maskAlphaShift, text: us)
+        check(toggle.count == 1 && toggle[0].count == 1 && toggle[0]["type"] as? String == "capsLockToggle", "Caps Lock is one toggle when negotiated")
+        check(matches(keys.key(0, down: true, flags: .maskAlphaShift, iso: false, text: us), code: 30, keysym: 0x61, modifiers: 0, state: 1),
+              "and this Mac's own Caps Lock changes no key")
+        var plain = WireKeys()
+        let press = plain.capsLock(flags: .maskAlphaShift, text: us)
+        check(press.count == 2 && matches([press[0]], code: 58, keysym: 0, modifiers: 32, state: 1, locks: 1)
+              && matches([press[1]], code: 58, keysym: 0, modifiers: 32, state: 0, locks: 1), "else it is a press and a release")
+        check(matches(plain.key(0, down: true, flags: .maskAlphaShift, iso: false, text: us), code: 30, keysym: 0x41, modifiers: 32, state: 1, locks: 1),
+              "and letters carry the lock")
+    }
+
+    // MARK: - Pointer
+
+    static func scroll(_ dx: Double, _ dy: Double, precise: Bool = true, _ phase: NSEvent.Phase, momentum: NSEvent.Phase = []) -> [[Double]] {
+        WirePointer.scroll(dx: dx, dy: dy, precise: precise, phase: phase, momentum: momentum).map { message in
+            ["dx", "dy"].map { message[$0] as? Double ?? .nan } + ["phase", "source"].map { Double(message[$0] as? Int ?? -1) }
+        }
+    }
+
+    static func pointerTests() {
+        check((0...7).map(WirePointer.button) == [272, 273, 274, 275, 276, 277, 278, 279] && WirePointer.button(8) == nil,
+              "the first eight buttons are BTN_LEFT to BTN_TASK")
+        let size = StreamSize(fitting: 1920, 1080)
+        check(WirePointer.normalized(CGPoint(x: 960, y: 270), in: size, clamped: false) == CGPoint(x: 0.5, y: 0.25), "positions are 0 to 1")
+        check(WirePointer.normalized(CGPoint(x: 1920, y: 10), in: size, clamped: false) == nil
+              && WirePointer.normalized(CGPoint(x: -1, y: 10), in: size, clamped: false) == nil, "beside the picture the pointer is the Mac's")
+        check(WirePointer.normalized(CGPoint(x: 2500, y: -40), in: size, clamped: true) == CGPoint(x: 1, y: 0), "a drag stays at the edge")
+
+        check(scroll(0, 1, precise: false, []) == [[0, 15, 2, 1]], "a wheel step is 15 pixels without a gesture")
+        check(scroll(0, 0.1, precise: false, []) == [[0, 15, 2, 1]] && scroll(0, -2.4, precise: false, []) == [[0, -45, 2, 1]]
+              && scroll(-0.1, 0, precise: false, []) == [[-15, 0, 2, 1]], "an accelerated notch is rounded away from zero to whole steps")
+        check(scroll(0, 0, precise: false, []).isEmpty, "a wheel event without movement is not sent")
+        check(scroll(2, -3.5, .began) == [[0, 0, 1, 2], [2, -3.5, 2, 2]], "a gesture begins without a delta")
+        check(scroll(0, 0, .ended) == [[0, 0, 3, 2]] && scroll(0, 0, .cancelled) == [[0, 0, 4, 2]], "and ends or is cancelled the same way")
+        check(scroll(0, 9, [], momentum: .changed).isEmpty, "momentum stays here")
+        check(scroll(0, 0.25, []) == [[0, 0.25, 0, 3]], "a precise wheel without a gesture is continuous")
+    }
+
+    // A connection that takes `room` movements and always takes everything else.
+    static func movementTests() {
+        var movements = Movements(), room = 1
+        var wire: [String] = []
+        func write(_ message: [String: Any]) {
+            let numbers = ["x", "y", "dx", "dy"].compactMap { message[$0] as? Double }.map { String($0) }
+            wire.append(([message["type"] as? String ?? "?"] + numbers).joined(separator: " "))
+        }
+        func offer(_ message: [String: Any]) -> Bool {
+            guard room > 0 else { return false }
+            room -= 1
+            write(message)
+            return true
+        }
+        func click() {
+            movements.flush(write)
+            write(["type": "button"])
+        }
+        func pointer(_ x: Double) { movements.add(.pointer(CGPoint(x: x, y: 0.5)), offer: offer) }
+        func motion(_ dx: Double, _ dy: Double) { movements.add(.motion(CGPoint(x: dx, y: dy)), offer: offer) }
+
+        pointer(0.1)
+        check(wire == ["pointer 0.1 0.5"] && movements.waiting.isEmpty, "a movement the connection takes does not wait")
+        pointer(0.2); pointer(0.3); pointer(0.4)
+        check(wire.count == 1 && movements.waiting == [.pointer(CGPoint(x: 0.4, y: 0.5))], "of refused positions only the newest waits")
+        click()
+        check(wire.suffix(2) == ["pointer 0.4 0.5", "button"] && movements.waiting.isEmpty, "and goes out before the click")
+        click()
+        check(wire.last == "button" && wire.count == 4, "a click without a waiting movement goes alone")
+
+        wire = []
+        motion(3, -1); motion(4, 0.5); motion(-2, 0)
+        check(wire.isEmpty && movements.waiting == [.motion(CGPoint(x: 5, y: -0.5))], "refused relative movements add up")
+        room = 1
+        motion(1, 1)
+        check(wire == ["motion 6.0 0.5"] && movements.waiting.isEmpty, "and go out together with the next one")
+        motion(10, 0)
+        click()
+        check(wire.suffix(2) == ["motion 10.0 0.0", "button"], "or before a click")
+
+        wire = []
+        pointer(0.5); motion(2, 2); motion(1, 1); pointer(0.6); pointer(0.7)
+        check(movements.waiting.count == 3, "capturing the pointer in between keeps the order")
+        room = 2
+        pointer(0.8)
+        check(wire == ["pointer 0.5 0.5", "motion 3.0 3.0"] && movements.waiting == [.pointer(CGPoint(x: 0.8, y: 0.5))],
+              "what does not fit goes on waiting")
+
+        wire = []
+        movements = Movements()
+        motion(Movements.motionLimit, 0); motion(5, 0)
+        movements.flush(write)
+        check(wire == ["motion 100000.0 0.0", "motion 5.0 0.0"], "no message carries more than the other end accepts, and nothing is lost")
+    }
+
+    // MARK: - Colour
+
+    static func near(_ value: SIMD3<Float>, _ expected: SIMD3<Float>) -> Bool { simd_reduce_max(simd_abs(value - expected)) < 0.5 / 255 }
+
+    static func colourTests() {
+        let half = SIMD2<Float>(0.5, 0.5)
+        let limited = ColourMatrix(.bt709, fullRange: false, chromaScale: half)
+        func bytes(_ y: Float, _ cb: Float, _ cr: Float) -> SIMD3<Float> { SIMD3(y, cb, cr) / 255 }
+        check(near(limited.rgb(bytes(16, 128, 128)), SIMD3(0, 0, 0)) && near(limited.rgb(bytes(235, 128, 128)), SIMD3(1, 1, 1)),
+              "limited range black and white are exact")
+        // Rec. ITU-R BT.709 limited range 8-bit codes of the primaries.
+        let error = simd_reduce_max(simd_abs(limited.rgb(bytes(63, 102, 240)) - SIMD3(1, 0, 0)))
+        check(error < 2.0 / 255, "decodes BT.709 red")
+        check(simd_reduce_max(simd_abs(limited.rgb(bytes(32, 240, 118)) - SIMD3(0, 0, 1))) < 2.0 / 255, "decodes BT.709 blue")
+        let full = ColourMatrix(.bt601, fullRange: true, chromaScale: SIMD2(1, 1))
+        check(near(full.rgb(bytes(255, 128, 128)), SIMD3(1, 1, 1)) && near(full.rgb(bytes(100, 128, 128)), SIMD3(repeating: 100.0 / 255)),
+              "full range grey is unchanged")
+        check(near(full.rgb(bytes(76.245, 84.97, 255.5)), SIMD3(1, 0, 0)), "decodes BT.601 full range red")
+        check(MemoryLayout<ColourMatrix>.stride == 80 && MemoryLayout<ColourMatrix>.offset(of: \.offset) == 48
+              && MemoryLayout<ColourMatrix>.offset(of: \.chromaScale) == 64, "has the layout the shader reads")
+    }
+}

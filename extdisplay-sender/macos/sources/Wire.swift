@@ -22,6 +22,11 @@ enum Wire {
     // decoding, one queued. EXTDISPLAY_FRAME_WINDOW in extdisplay-protocol.h
     // is the same contract.
     static let frameWindow = 2
+    // EXTDISPLAY_DIM_*, EXTDISPLAY_PIXELS_MAX and EXTDISPLAY_FPS_MAX in extdisplay-protocol.h.
+    static let sides = 64...8192
+    static let maxPixels = 8192 * 4608
+    static let frameRates = 1...240
+    static let scales = 0.5...4.0
     // The session-code identity; paired credentials derive a fresh identity per dial.
     static let identity = "locachy-session"
     // TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256 (RFC 7905): PSK with an ephemeral key exchange.
@@ -134,10 +139,13 @@ enum Wire {
         guard bytes.count <= maxControl else { throw SenderError("Control message too large") }
         return bytes
     }
+    // OpenDisplay's demux: a payload that is not a control message is video.
+    static func isControl(_ payload: Data) -> Bool {
+        payload.first == 123 && payload.count <= maxControl && !payload.contains(0)
+    }
     // `typed` objects are messages and carry a string "type"; sealed pairing boxes do not.
     static func object(_ data: Data, typed: Bool = true) throws -> [String: Any] {
-        guard !data.isEmpty, data.count <= maxControl, data.first == 123,
-              !data.contains(0), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard isControl(data), let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               !typed || object["type"] is String else { throw SenderError("Invalid control message") }
         return object
     }
@@ -164,6 +172,9 @@ enum Wire {
 struct Panel: Equatable {
     // H.264 High level 5.2: 2,073,600 macroblocks per second (MaxMBPS).
     static let maxMacroblocksPerSecond = 2_073_600
+    // The refresh rate of every mode the virtual display is created with
+    // (patches/session-display.patch); it draws no more pictures than that.
+    static let virtualDisplayRate = 60
 
     static func h264SafeRate(width: Int, height: Int, requested: Int) -> Int {
         let macroblocks = max(1, ((width + 15) / 16) * ((height + 15) / 16))
@@ -279,22 +290,22 @@ struct Panel: Equatable {
             peerGrantCode = nil
         }
         let panel = hello["panel"] as? [String: Any] ?? hello
-        width = try Wire.integer(panel, panel["width"] == nil ? "pixelsWide" : "width", 64...4096)
-        height = try Wire.integer(panel, panel["height"] == nil ? "pixelsHigh" : "height", 64...4096)
-        _ = try Wire.number(panel, "scale", 0.5...4)
+        width = try Wire.integer(panel, panel["width"] == nil ? "pixelsWide" : "width", Wire.sides)
+        height = try Wire.integer(panel, panel["height"] == nil ? "pixelsHigh" : "height", Wire.sides)
+        _ = try Wire.number(panel, "scale", Wire.scales)
         // Enable HiDPI (@2x) for any mainstream panel resolution; Capture.swift's
         // MetalPerformanceShaders scaler handles arbitrary ratios cleanly.
         scale = (max(width, height) >= 640 && min(width, height) >= 480) ? 2 : 1
         // VirtualCanvasSizing rounds to even points; capture verifies the
         // resulting mode and the receiver reads the real size from the SPS.
-        guard width * height <= 16 * 1024 * 1024 else { throw SenderError("Panel is too large") }
+        guard width * height <= Wire.maxPixels else { throw SenderError("Panel is too large") }
         // The receiver always sends displayMaxFrameRate, but absence means the
         // legacy 60 Hz contract. H.264 level 5.2 caps macroblocks per second,
         // so only H.264 lowers its rate via Panel.h264SafeRate.
         let requestedRate = hello["displayMaxFrameRate"] == nil ? 60
-            : try Wire.integer(hello, "displayMaxFrameRate", 1...120)
+            : try Wire.integer(hello, "displayMaxFrameRate", Wire.frameRates)
         let panelW = width, panelH = height
-        let baseFps = min(60, requestedRate)
+        let baseFps = min(Self.virtualDisplayRate, requestedRate)
         let priority = ["hevc444", "hevc", "hevc420", "h264"]
         var negotiatedCodec: String?
         var negotiatedFps = baseFps
@@ -328,6 +339,47 @@ struct Panel: Equatable {
         }
         codec = selectedCodec
         fps = negotiatedFps
+    }
+}
+
+// What one connection to a receiver is for: this Mac fills its display, or
+// shows its screen in a window. A receiver in send mode takes the cable's
+// session code for nothing but remembering this Mac.
+enum SessionRole: CaseIterable {
+    case display, view, pairing
+
+    // Starts a paired PSK identity: this alone tells the receiver which one is wanted.
+    var identityPrefix: String { self == .view ? "v" : "p" }
+    // Names the connection in the reasons it ends with.
+    var label: String {
+        switch self {
+        case .display: return "Display"
+        case .view: return "Screen view"
+        case .pairing: return "Pairing connection"
+        }
+    }
+}
+
+// Why a receiver does not, or no longer, let this Mac see its screen.
+enum ViewRefusal: String, CaseIterable {
+    case off, busy // The reasons of "refused".
+    case closing   // "closing": it ended the open view on purpose (its switch is off).
+
+    func words(_ name: String) -> String {
+        switch self {
+        case .off: return "\(name) does not allow showing its screen at the moment. Press S on its Extended display panel to allow it."
+        case .busy: return "Another computer is viewing \(name)."
+        case .closing: return "\(name) stopped showing its screen."
+        }
+    }
+
+    // The reason SecureTransport.onEnd gives for it, and back.
+    var endReason: String {
+        self == .closing ? "The receiver ended the view" : "The receiver refused to show its screen (\(rawValue))"
+    }
+    init?(endReason: String) {
+        guard let match = Self.allCases.first(where: { $0.endReason == endReason }) else { return nil }
+        self = match
     }
 }
 
@@ -372,7 +424,8 @@ struct PairingResult: Equatable {
     }
 }
 
-// One phase per authenticated connection. A redial always starts at greeting.
+// One phase per authenticated connection. A redial always starts at greeting,
+// or at asking for a view.
 enum ReceiverSession: Equatable {
     enum Redial: Equatable {
         case released
@@ -395,6 +448,9 @@ enum ReceiverSession: Equatable {
         case remember
         case remembered(PairingResult)
         case frameShown
+        case viewing
+        case refused(ViewRefusal)
+        case viewControl
         case ignore
     }
 
@@ -407,15 +463,35 @@ enum ReceiverSession: Equatable {
     case remembering(showing: String, named: Bool)
     case active(Panel)
     case releasing(ReleaseProgress)
+    // A view: asked for by the TLS identity and not granted yet, then granted.
+    // `held`: a receiver in send mode shows its screen elsewhere and may grant
+    // it at any time. It may have to start its screen after viewing, so its
+    // keepalive counts from the first streamConfig.
+    case asking(held: Bool)
+    case viewing(streaming: Bool)
     case ended
 
+    init(role: SessionRole) { self = role == .view ? .asking(held: false) : .greeting }
+
+    // Carries the session's own messages, beyond the lobby.
     var isActive: Bool {
-        if case .active = self { return true }
-        return false
+        switch self {
+        case .active, .viewing: return true
+        default: return false
+        }
+    }
+
+    // Both ends ping and answer; silence means the peer is gone.
+    var keepsAlive: Bool {
+        switch self {
+        case .active, .viewing(streaming: true): return true
+        default: return false
+        }
     }
 
     // A nil storedHostID means the connection authenticated with the cable session code.
-    mutating func receive(_ object: [String: Any], storedHostID: String? = nil) throws -> Event {
+    mutating func receive(_ object: [String: Any], storedHostID: String? = nil,
+                          role: SessionRole = .display) throws -> Event {
         let type = object["type"] as? String ?? ""
         func name(_ key: String) throws -> String {
             guard object.count == 2, let value = Wire.wireName(object[key], allowEmpty: true) else {
@@ -435,6 +511,9 @@ enum ReceiverSession: Equatable {
                 }
                 return .held(showing: showing)
             case "hello":
+                guard role != .pairing else {
+                    throw SenderError("The receiver started a display on a connection that is only for pairing")
+                }
                 let panel = try Panel(hello: object, discoveredHostID: storedHostID)
                 self = .active(panel)
                 return .start(panel)
@@ -467,6 +546,35 @@ enum ReceiverSession: Equatable {
             }
         case .releasing:
             guard type == "replaced" else { return .ignore }
+        case .asking(let held):
+            switch type {
+            case "held":
+                let showing = object.count == 1 ? "" : try name("showing")
+                self = .asking(held: true)
+                return .held(showing: showing)
+            case "closing" where held && object.count == 1:
+                self = .ended
+                return .refused(.closing)
+            case "viewing":
+                guard object.count == 1 else { throw SenderError("Invalid viewing message: expected no field besides type") }
+                self = .viewing(streaming: false)
+                return .viewing
+            case "refused":
+                guard object.count == 2, let refusal = (object["reason"] as? String).flatMap(ViewRefusal.init(rawValue:)),
+                      refusal != .closing else {
+                    throw SenderError("Invalid refused message: expected the reason off or busy")
+                }
+                self = .ended
+                return .refused(refusal)
+            default: throw SenderError("Expected viewing, held or refused from the receiver")
+            }
+        case .viewing:
+            if type == "closing" {
+                self = .ended
+                return .refused(.closing)
+            }
+            if type == "streamConfig" { self = .viewing(streaming: true) }
+            return .viewControl
         case .ended:
             return .ignore
         }
@@ -612,32 +720,52 @@ struct FrameStats: Equatable {
 }
 
 // A bounded incremental reader. Failure poisons the stream; no resynchronizing
-// through attacker-controlled bytes after a malformed length or truncated EOF.
+// through attacker-controlled bytes after a malformed length. At most one
+// payload within the limit is held.
 struct FrameReader {
     private let limit: Int
-    private var bytes = Data()
+    private var header: [UInt8] = []
+    // The announced length of the payload being read; 0 while reading a header.
+    private var size = 0
+    private var payload = Data()
     private var failed = false
     init(limit: Int = Wire.maxControl) { self.limit = limit }
+
+    // Bytes until the header or payload being read is complete.
+    var missing: Int { size == 0 ? 4 - header.count : size - payload.count }
+
+    // `receive` gets each payload with indices from 0. One that is the whole
+    // chunk is passed on as it is; one split over chunks is copied once.
     mutating func feed(_ chunk: Data, receive: (Data) throws -> Void) throws {
         guard !failed else { throw SenderError("Poisoned frame stream") }
         do {
-            // Network reads are capped at 64 KiB. Process between appends so a
-            // peer cannot inflate the accumulator with concatenated frames.
-            guard chunk.count <= 65536 else { throw SenderError("Read chunk too large") }
-            bytes.append(chunk)
-            while bytes.count >= 4 {
-                let size = bytes.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
-                guard size > 0, size <= limit else { throw SenderError("Invalid control frame length") }
-                guard bytes.count >= size + 4 else { break }
-                let payload = Data(bytes.dropFirst(4).prefix(size))
-                bytes.removeFirst(size + 4)
-                try receive(payload)
+            var rest = chunk
+            while !rest.isEmpty {
+                let part = rest.prefix(missing)
+                rest = rest.dropFirst(part.count)
+                if size == 0 {
+                    header.append(contentsOf: part)
+                    guard header.count == 4 else { break }
+                    let announced = header.reduce(0) { ($0 << 8) | Int($1) }
+                    header.removeAll(keepingCapacity: true)
+                    guard announced > 0, announced <= limit else { throw SenderError("Invalid frame length") }
+                    size = announced
+                    continue
+                }
+                let whole: Data
+                if part.count == size {
+                    whole = part.startIndex == 0 ? part : Data(part)
+                } else {
+                    if payload.isEmpty { payload.reserveCapacity(size) }
+                    payload.append(part)
+                    guard payload.count == size else { break }
+                    whole = payload
+                    payload = Data()
+                }
+                size = 0
+                try receive(whole)
             }
-            guard bytes.count <= limit + 4 else { throw SenderError("Control buffer overflow") }
-        } catch { failed = true; bytes.removeAll(); throw error }
-    }
-    func finish() throws {
-        guard !failed, bytes.isEmpty else { throw SenderError("Truncated control frame") }
+        } catch { failed = true; header = []; payload = Data(); throw error }
     }
 }
 

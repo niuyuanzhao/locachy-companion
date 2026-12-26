@@ -314,6 +314,7 @@ TARGET="$(uname -m)-apple-macos13.0"
     "$ROOT/sources/Capture.swift" \
     "$ROOT/sources/LinkInterfaces.swift" \
     "$ROOT/sources/Discovery.swift" \
+    "$ROOT"/sources/Viewer*.swift \
     "$ROOT/sources/ConnectionWindow.swift" \
     "$ROOT/sources/SenderMain.swift" \
     -o "$PRODUCT"
@@ -339,11 +340,11 @@ cat >"$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>org.locachy.extdisplay.sender</string>
 <key>CFBundleName</key><string>LOCachy Extended Display</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.8.1</string>
-<key>CFBundleVersion</key><string>0.8.1</string>
+<key>CFBundleShortVersionString</key><string>0.9.0</string>
+<key>CFBundleVersion</key><string>0.9.0</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
-<key>NSLocalNetworkUsageDescription</key><string>Discover, pair with and connect to LOCachy extended displays over Thunderbolt/USB4 or the local network.</string>
+<key>NSLocalNetworkUsageDescription</key><string>Discover, pair with and connect to LOCachy computers over Thunderbolt/USB4 or the local network.</string>
 <key>NSBonjourServices</key><array><string>_locachy-ext._tcp</string></array>
 <key>NSScreenCaptureUsageDescription</key><string>Capture the LOCachy virtual display so it can be shown on the LOCachy computer.</string>
 <key>NSAccessibilityUsageDescription</key><string>Apply keyboard and pointer input from LOCachy to the virtual display.</string>

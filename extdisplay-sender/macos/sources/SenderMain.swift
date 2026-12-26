@@ -99,20 +99,23 @@ final class Sender {
     var onEnd: ((String, Int32, Bool, ReceiverSession.Redial?) -> Void)?
 
     convenience init(endpoint: ReceiverEndpoint, peer: StoredPeer) throws {
-        var key = try PeerStore.decodePSK(peer.pskBase32)
-        defer { key.resetBytes(in: 0..<key.count) }
-        try self.init(endpoint: endpoint, key: key, storedHostID: peer.hostID)
+        self.init(endpoint: endpoint, transport: try SecureTransport(endpoint: endpoint, peer: peer, role: .display),
+                  storedHostID: peer.hostID)
     }
 
-    init(endpoint: ReceiverEndpoint, key: Data, storedHostID: String? = nil,
-         inputCoordinator: InputCoordinator = .shared) throws {
-        // Revalidate the interface immediately before dialing. Discovery is not authorization.
+    // The cable's one-time session code: for a display, or only to be remembered.
+    convenience init(endpoint: ReceiverEndpoint, key: Data, role: SessionRole = .display) throws {
         try LinkInterfaces.require(endpoint)
+        self.init(endpoint: endpoint, transport: try SecureTransport(endpoint: endpoint, key: key, identity: Wire.identity,
+                                                                    storedHostID: nil, role: role))
+    }
+
+    private init(endpoint: ReceiverEndpoint, transport: SecureTransport, storedHostID: String? = nil,
+                 inputCoordinator: InputCoordinator = .shared) {
         self.endpoint = endpoint
+        self.transport = transport
         self.inputCoordinator = inputCoordinator
         self.storedHostID = storedHostID
-        let identity = storedHostID == nil ? Wire.identity : try PSKDerivation.pairedIdentity(psk: key)
-        transport = try SecureTransport(endpoint: endpoint, key: key, identity: identity, storedHostID: storedHostID)
         transport.onControl = { [weak self] event, object in
             guard let self else { return }
             switch event {
@@ -127,15 +130,6 @@ final class Sender {
             default: break
             }
             if case .control = event, let type = object["type"] as? String {
-                if type == "ping" {
-                    // Reply on the transport queue directly so main-thread work never stalls keepalive.
-                    var pong: [String: Any] = ["type": "pong", "mt": Int(Date().timeIntervalSince1970 * 1000)]
-                    if object["t"] != nil, let ts = try? Wire.integer(object, "t", 0...Int.max) {
-                        pong["t"] = ts
-                    }
-                    self.transport.sendObject(pong)
-                    return
-                }
                 if type == "kf" {
                     self.captureLock.lock()
                     let session = self.inputCapture
@@ -251,7 +245,8 @@ final class Sender {
             case "closing", "sleeping": finish("Receiver ended the session", code: 0)
             default: break
             }
-        case .redial, .remember, .remembered, .frameShown, .ignore: break // Already handled on the transport queue.
+        // Already handled on the transport queue, or of a view.
+        case .redial, .remember, .remembered, .frameShown, .viewing, .refused, .viewControl, .ignore: break
         }
     }
 
