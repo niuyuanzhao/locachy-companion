@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// One view of another computer's desktop: a connection, its decoder and its window.
+// One view of another computer's screen: a connection, its decoder, its sound and its window.
 import AppKit
 import CoreVideo
 
@@ -20,6 +20,9 @@ final class ViewSession {
     // when dialing again would change nothing (a refused credential, a stream
     // this Mac cannot show) or the view is switched off.
     private(set) var awaitsNext = false
+
+    // The switch "Sound". It only silences this Mac: what the other computer sends stays the same.
+    var playsSound = true { didSet { setSound() } }
 
     // The sessions with a window, by host ID. An ended one stays until its
     // window is closed or the next session of the same computer, started like
@@ -47,11 +50,16 @@ final class ViewSession {
     private let stream = DispatchQueue(label: "locachy.viewer.stream", qos: .userInteractive)
     private let decoder = ViewerDecoder()
     private var ledger = FrameLedger()
+    private var stats = ViewStats()
+    private var sendsSound = false      // The other computer agreed to it.
     private var surface: ViewerSurface? // Nil once the session has ended: the window may show the next one's.
     private var config: StreamConfig?
     private var dark = false            // The other computer is locked.
     private var announced = false       // The main thread knows that there is a picture to show.
     private var unseen = false          // The window waits for the first picture to appear with it.
+
+    // Straight from the connection's queue: no picture is in its way here.
+    private let sound = SoundPlayer()
 
     init(endpoint: ReceiverEndpoint, peer: StoredPeer, name: String) throws {
         hostID = peer.hostID
@@ -61,9 +69,17 @@ final class ViewSession {
         transport.onViewing = { [weak self] in DispatchQueue.main.async { self?.greet() } }
         transport.onControl2 = { [weak self] in self?.control($0) }
         transport.onVideo = { [weak self] payload in
-            // Sound has its own acknowledgement rules (none) and no player yet.
-            guard !AccessUnit.isSound(payload) else { return }
-            self?.stream.async { self?.video(payload) }
+            guard let self else { return }
+            guard AccessUnit.isSound(payload) else {
+                let now = CACurrentMediaTime()
+                self.stream.async { self.video(payload, at: now) }
+                return
+            }
+            if !self.sound.receive(payload) { self.conclude("\(name) sent an invalid sound message") }
+        }
+        sound.onFailure = { [weak self] reason in
+            if let reason { SenderLog.info("The sound of \(name) cannot be played: \(reason)") }
+            DispatchQueue.main.async { self?.window?.soundFailure = reason }
         }
         transport.onEnd = { [weak self] reason, authFailed, _ in
             DispatchQueue.main.async { self?.finish(reason, authFailed: authFailed) }
@@ -122,6 +138,7 @@ final class ViewSession {
     private func attach(_ window: ViewerWindow) {
         Self.open[hostID] = self
         self.window = window
+        window.soundFailure = nil // Of the session before.
         let surface = window.surface, unseen = !window.appeared
         stream.async { (self.surface, self.unseen) = (surface, unseen) }
         window.onGeometry = { [weak self] in self?.geometryChanged() }
@@ -186,9 +203,13 @@ final class ViewSession {
         case .ended(let reason): showEnd(reason)
         }
         if state != .showing { movements = Movements() }
+        setSound()
         keepAwake()
         onState?(state)
     }
+
+    // A window that is covered or in the Dock goes on playing.
+    private func setSound() { sound.play(playsSound && state == .showing && isOpen) }
 
     private func showEnd(_ reason: String) {
         if awaitsNext {
@@ -231,7 +252,11 @@ final class ViewSession {
     private func visibilityChanged(_ on: Bool) {
         visible = on
         keepAwake()
-        stream.async { if on { self.acknowledge(self.ledger.resume()) } else { self.ledger.pause() } }
+        stream.async {
+            guard on else { self.ledger.pause(); return }
+            if self.ledger.paused { self.stats.hidden() }
+            self.acknowledge(self.ledger.resume())
+        }
     }
 
     // MARK: - Connection
@@ -278,6 +303,7 @@ final class ViewSession {
             switch object["type"] as? String {
             case "welcome":
                 let profile = try ViewerProfile(welcome: object)
+                stream.async { self.sendsSound = profile.sound }
                 DispatchQueue.main.async { self.agreed(profile) }
             case "streamConfig":
                 let config = try StreamConfig(object)
@@ -336,6 +362,7 @@ final class ViewSession {
         transport.stop(reason)
         // Before the window can go to the next session: frames still being decoded find no surface.
         stream.sync {
+            log(stats.finish())
             surface?.forget()
             surface = nil
             decoder.invalidate()
@@ -359,15 +386,29 @@ final class ViewSession {
         if on { surface?.forget() }
     }
 
-    private func video(_ payload: Data) {
+    // The numbers of a period: how fast and how late the pictures were, and why.
+    private func log(_ numbers: ViewStats.Numbers?) {
+        guard let numbers, let config else { return }
+        let heard = sendsSound ? "\(sound.takeUnderruns()) sound underruns" : "without sound"
+        SenderLog.info("View of \(name): \(numbers.words), \(config.codec.rawValue) \(config.size) decoded in "
+                       + "\(decoder.software ? "software" : "hardware"), \(transport.medium), \(heard)")
+    }
+
+    private func video(_ payload: Data, at now: TimeInterval) {
         guard surface != nil else { return }
         let id = ledger.receive()
+        log(stats.receive(id, at: now))
         guard let config else {
             conclude("\(name) sent a picture before the size of the stream")
             return
         }
+        let begun = CACurrentMediaTime()
         let submitted = decoder.decode(payload, id: id) { [weak self] buffer, status in
-            self?.stream.async { self?.decoded(id, buffer, status, config.size) }
+            let took = CACurrentMediaTime() - begun
+            self?.stream.async {
+                if buffer != nil { self?.stats.decoded(in: took) }
+                self?.decoded(id, buffer, status, config.size)
+            }
         }
         guard case .dropped(let loss) = submitted else { return }
         dropped(id)
@@ -402,7 +443,9 @@ final class ViewSession {
     private func reached(_ step: ViewerSurface.Step, _ id: Int) {
         switch step {
         case .committed: announce()
-        case .presented: acknowledge(ledger.present(id))
+        case .presented(let time):
+            stats.show(id, at: time)
+            acknowledge(ledger.present(id))
         case .dropped: dropped(id)
         }
     }
@@ -419,7 +462,10 @@ final class ViewSession {
         }
     }
 
-    private func dropped(_ id: Int) { acknowledge(ledger.drop(id)) }
+    private func dropped(_ id: Int) {
+        stats.drop(id)
+        acknowledge(ledger.drop(id))
+    }
 
     private func acknowledge(_ count: Int) {
         for _ in 0..<count { transport.sendObject(["type": "frameShown"]) }

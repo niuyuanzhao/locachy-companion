@@ -94,6 +94,7 @@ final class SecureTransport {
     private let role: SessionRole
     private let storedHostID: String?
     private let link: LinkKind
+    let medium: String // For the log.
     private var ready = false
     private var ended: Bool { connection == nil }
     private var queuedVideo = 0
@@ -268,6 +269,7 @@ final class SecureTransport {
         self.storedHostID = storedHostID
         link = endpoint.kind
         let (host, selected) = try Self.scoped(endpoint)
+        medium = link == .cable ? "Thunderbolt" : selected.type == .wifi ? "Wi-Fi" : "Ethernet"
         let parameters = link == .cable
             ? Self.cableParameters(key: key, identity: identity, queue: queue, interface: selected)
             : try Self.bindLAN(Self.lanParameters(key: key, identity: identity, queue: queue), to: selected)

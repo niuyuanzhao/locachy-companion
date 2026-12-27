@@ -8,14 +8,20 @@ import QuartzCore
 // Why a Metal layer and not AVSampleBufferDisplayLayer: that one decodes and
 // queues by itself, never says when (or whether) one picture reached the
 // screen, which frameShown has to, and its Y'CbCr conversion is its own. Here
-// the queue is ours: a picture is drawn when it is decoded and shown at the
-// next refresh (displaySyncEnabled, so never torn). Three drawables, so that
-// drawing never waits for the one on the screen; the sender's frame window
-// (Wire.frameWindow) bounds what is under way, not the number of drawables.
+// a picture is drawn as soon as it is decoded and shown at a refresh
+// (displaySyncEnabled, so never torn): the next one in full screen, where the
+// drawable goes to the display directly, and one later in a window, which the
+// WindowServer puts together first. CAMetalDisplayLink would cost more: on
+// macOS 27 its drawables are for a refresh 3 (at 60 Hz) to 5 (at 120 Hz) ahead,
+// and preferredFrameLatency is only a wish.
+// In a window a drawable is busy for up to three refreshes, one or two on its
+// way and one on the glass, so three are the fewest that show a picture at
+// every refresh. When all are busy the newest picture waits in nextDrawable,
+// and GlassQueue keeps those already drawn from waiting behind each other.
 final class ViewerSurface {
     enum Step {
         case committed // On its way to the screen; possibly again, when it is drawn again.
-        case presented // It was on the screen.
+        case presented(TimeInterval) // It came on the screen, in host time.
         case dropped   // It was not, and will not be unless it is drawn again.
     }
 
@@ -55,7 +61,12 @@ final class ViewerSurface {
     private var waiting: Picture?
     private var last: Picture? // For drawing again when the window has changed.
     private var drawableSize = CGSize.zero
+    private var refresh: TimeInterval = 1 / 60
     private var visible = false
+    private var glass = GlassQueue()
+    private var underWay = 0 // Drawn, not on the glass yet.
+    private var turn = 0     // Counts the times the window was hidden or seen again: no report comes from a hidden one.
+    private var missed = false // macOS had no drawable for a whole second.
 
     init() throws {
         guard let device = MTLCreateSystemDefaultDevice(), let commands = device.makeCommandQueue() else {
@@ -86,15 +97,17 @@ final class ViewerSurface {
         layer.backgroundColor = .black
     }
 
-    // The view's size in pixels. Main thread; draws the last picture again.
-    func resize(_ size: CGSize, scale: CGFloat) {
+    // The view's size in pixels and the time between two refreshes of its
+    // screen. Main thread; draws the last picture again.
+    func resize(_ size: CGSize, scale: CGFloat, refresh: TimeInterval) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.contentsScale = scale
         CATransaction.commit()
         lock.lock()
         let changed = drawableSize != size
-        drawableSize = size
+        if changed || refresh != self.refresh { glass = GlassQueue() } // Another way to the glass, maybe.
+        (drawableSize, self.refresh) = (size, refresh)
         lock.unlock()
         if changed { drawAgain() }
     }
@@ -104,6 +117,7 @@ final class ViewerSurface {
         lock.lock()
         let changed = visible != on
         visible = on
+        if changed { (glass, underWay, missed, turn) = (GlassQueue(), 0, false, turn + 1) }
         lock.unlock()
         if changed && on { drawAgain() }
     }
@@ -111,11 +125,17 @@ final class ViewerSurface {
     // The newest picture wins; one that still waits for its turn is dropped.
     func show(_ picture: Picture) {
         lock.lock()
-        let replaced = waiting
+        let replaced = waiting, givesWay = glass.leavesOut(behind: underWay > 0), refresh = self.refresh
         waiting = picture
         lock.unlock()
         replaced?.report(.dropped)
-        queue.async { self.draw(again: false) }
+        guard givesWay else {
+            queue.async { self.draw(again: false) }
+            return
+        }
+        // It would only queue. The next one is a refresh away; if none comes
+        // by then it is this one's turn, for the refresh it would have had anyway.
+        queue.asyncAfter(deadline: .now() + 1.25 * refresh) { self.draw(again: false) }
     }
 
     func drawAgain() { queue.async { self.draw(again: true) } }
@@ -145,20 +165,40 @@ final class ViewerSurface {
         lock.lock()
         let fresh = waiting
         if let fresh { (waiting, last) = (nil, fresh) }
-        let picture = last
+        let picture = last, behind = underWay > 0, turn = self.turn
+        missed = ready && drawable == nil
         lock.unlock()
         guard let drawable, let buffer = commands.makeCommandBuffer(), encode(picture, on: drawable.texture, buffer) else {
             fresh?.report(.dropped)
             return
         }
-        if let picture {
+        lock.lock()
+        if turn == self.turn { underWay += 1 }
+        lock.unlock()
+        let drawn = CACurrentMediaTime()
+        drawable.addPresentedHandler { [weak self] in
             // 0: skipped, because a newer one was there in time. A picture drawn
             // again is reported again: the first time may have been while hidden.
-            drawable.addPresentedHandler { picture.report($0.presentedTime > 0 ? .presented : .dropped) }
+            let time = $0.presentedTime
+            self?.reached(turn, after: time > 0 ? time - drawn : nil, behind: behind)
+            picture?.report(time > 0 ? .presented(time) : .dropped)
         }
         buffer.present(drawable)
         buffer.commit()
         picture?.report(.committed)
+    }
+
+    // A drawn picture is on the glass, or was skipped.
+    private func reached(_ turn: Int, after delay: TimeInterval?, behind: Bool) {
+        lock.lock()
+        guard turn == self.turn else { lock.unlock(); return }
+        underWay = max(0, underWay - 1)
+        if let delay { glass.reached(after: delay, behind: behind, refresh: refresh) }
+        // There are drawables again, and what is on the screen is not the last picture.
+        let again = missed
+        missed = false
+        lock.unlock()
+        if again { drawAgain() }
     }
 
     private func encode(_ picture: Picture?, on target: MTLTexture, _ buffer: MTLCommandBuffer) -> Bool {

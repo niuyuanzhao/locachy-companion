@@ -13,6 +13,8 @@ struct StoredPeer: Codable, Equatable {
     var lastUsedAt: String
     // The switch "Show NAME's screen"; nil, as in older files, is off.
     var showsScreen: Bool? = nil
+    // The switch "Sound" beside it; nil is on.
+    var playsSound: Bool? = nil
 
     func matches(_ advertisement: DiscoveryAdvertisement) -> Bool {
         guard !advertisement.tags.isEmpty else { return false }
@@ -254,7 +256,8 @@ final class PeerStore {
             pskBase32: canonical,
             createdAt: created,
             lastUsedAt: peer.lastUsedAt.isEmpty ? nowStamp : peer.lastUsedAt,
-            showsScreen: peer.showsScreen ?? previous?.showsScreen
+            showsScreen: peer.showsScreen ?? previous?.showsScreen,
+            playsSound: peer.playsSound ?? previous?.playsSound
         )
         env.peers[peer.hostID] = normalized
         try storeLocked(env)
@@ -284,8 +287,9 @@ final class PeerStore {
         }
     }
 
-    func setShowsScreen(_ on: Bool, hostID: String) throws {
-        try update(hostID: hostID) { $0.showsScreen = on }
+    // The switches for its screen: \.showsScreen or \.playsSound.
+    func set(_ choice: WritableKeyPath<StoredPeer, Bool?>, _ on: Bool, hostID: String) throws {
+        try update(hostID: hostID) { $0[keyPath: choice] = on }
     }
 
     // Changes what is stored about a paired receiver; an unknown one stays unknown.

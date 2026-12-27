@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pure tests for a view of another computer: sizes and their pacing, the
-// messages, access units, acknowledgements, keys, scrolling and colour. No
-// window, GPU, decoder or connection is made, and no event is posted.
+// messages, access units, acknowledgements, the way to the glass, numbers,
+// sound, keys, scrolling and colour. No window, GPU, decoder, sound device or
+// connection is made, and no event is posted.
 import AppKit
 import CoreGraphics
 import Foundation
@@ -26,6 +27,9 @@ enum ViewerTests {
         messageTests()
         accessUnitTests()
         ledgerTests()
+        glassTests()
+        statsTests()
+        soundTests()
         keyTests()
         pointerTests()
         movementTests()
@@ -114,6 +118,7 @@ enum ViewerTests {
                   "hello offers exactly the codecs this Mac decodes")
             check(Set(decoded["input"] as? [String] ?? []) == Set(Wire.capabilities + ["capsLock", "screenState", "motion"]),
                   "hello offers every input name of a view")
+            check(decoded["audio"] as? [String] == ["pcm-s16le-48000-2"], "hello asks for the sound in the one format it plays")
             check(try Panel(hello: decoded).frameAck, "the hello is one a display would send")
         } catch { check(false, "hello: \(error)") }
 
@@ -129,6 +134,9 @@ enum ViewerTests {
                   "welcome tells what both ends have")
             let older = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities])
             check(!older.displayConfig, "displayConfig is off without its field")
+            let heard = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities,
+                                                    "audio": "pcm-s16le-48000-2"])
+            check(heard.sound && !older.sound, "and there is sound only if the other computer says so")
         } catch { check(false, "welcome: \(error)") }
         check(throwing { _ = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": ["key"]]) },
               "refuses a welcome without the required input")
@@ -213,14 +221,21 @@ enum ViewerTests {
         let shown = ledger.receive()
         ledger.pause()
         let last = ledger.receive()
-        check(ledger.present(shown) == 0 && ledger.drop(last) == 0 && ledger.received - ledger.acknowledged == Wire.frameWindow,
-              "a hidden window holds the acknowledgements back, which closes the sender's frame window")
+        check(ledger.present(shown) == 0 && ledger.drop(last) == 0 && ledger.received - ledger.acknowledged == 2,
+              "a hidden window holds the acknowledgements back, which stops the sender")
         check(ledger.resume() == 2 && ledger.resume() == 0, "and gives them all once it is seen again")
         ledger.pause()
         let lost = ledger.receive()
         check(ledger.resume() == 1 && ledger.present(lost) == 0, "also for a picture nothing was reported about")
         check(ledger.present(last) == 0 && ledger.present(lost + 1) == 0 && ledger.acknowledged == ledger.received,
               "late and unknown reports change nothing")
+
+        // The most a sender has under way, all of it hidden.
+        var eight = FrameLedger()
+        let under = (0..<8).map { _ in eight.receive() }
+        eight.pause()
+        check(under.allSatisfy { ($0 == 8 ? eight.present($0) : eight.drop($0)) == 0 } && eight.resume() == 8,
+              "eight pictures under way are held back and then acknowledged together")
 
         // Whatever happens to each picture, the count and the window hold.
         var random = SystemRandomNumberGenerator()
@@ -235,6 +250,205 @@ enum ViewerTests {
             held = held && sent == run.received
         }
         check(held, "exactly one acknowledgement for every message in every order")
+    }
+
+    // MARK: - The way to the glass
+
+    // A screen of 60 Hz. What is drawn comes on it in order, one at each
+    // refresh, the first at least `way` after the drawing. How long each took
+    // from its arrival to the glass; nil for one that was left out.
+    static func glass(_ arrivals: [Double], way: (Int) -> Double) -> [Double?] {
+        let refresh = 1.0 / 60
+        var queue = GlassQueue(), took = [Double?](repeating: nil, count: arrivals.count)
+        var underWay: [(shown: Double, drawn: Double, behind: Bool)] = [], lastRefresh = 0
+        var held: (picture: Int, until: Double)?
+        func settle(_ now: Double) {
+            while let first = underWay.first, first.shown <= now {
+                underWay.removeFirst()
+                queue.reached(after: first.shown - first.drawn, behind: first.behind, refresh: refresh)
+            }
+        }
+        func draw(_ picture: Int, at now: Double) {
+            settle(now)
+            lastRefresh = max(lastRefresh + 1, Int(((now + way(picture)) / refresh).rounded(.up)))
+            let shown = Double(lastRefresh) * refresh
+            underWay.append((shown, now, !underWay.isEmpty))
+            took[picture] = shown - arrivals[picture]
+        }
+        for (picture, now) in arrivals.enumerated() {
+            if let waiting = held, waiting.until <= now { draw(waiting.picture, at: waiting.until) }
+            held = nil // Drawn, or replaced by this one.
+            settle(now)
+            if queue.leavesOut(behind: !underWay.isEmpty) {
+                held = (picture, now + 1.25 * refresh)
+            } else {
+                draw(picture, at: now)
+            }
+        }
+        if let held { draw(held.picture, at: held.until) }
+        return took
+    }
+
+    static func glassTests() {
+        let refresh = 1.0 / 60, usual = refresh - 0.005 // Pictures come 5 ms after a refresh.
+        func near(_ took: Double?, _ expected: Double) -> Bool { took.map { abs($0 - expected) < 1e-6 } ?? false }
+        let steady = (0..<120).map { Double($0) * refresh + 0.005 }
+        check(glass(steady) { _ in 0.004 }.allSatisfy { near($0, usual) }, "a steady stream is never held up or thinned out")
+
+        // One picture comes 15 ms late, right before the next one.
+        var hiccup = steady
+        hiccup[30] += 0.015
+        let after = glass(hiccup) { _ in 0.004 }
+        check(near(after[31], usual + refresh), "two pictures at once: the second waits a refresh longer")
+        check(after.filter { $0 == nil }.count == 1 && after.suffix(80).allSatisfy { near($0, usual) },
+              "and one picture is left out, so that the wait does not stay")
+
+        let window = glass(steady) { $0 < 60 ? 0.004 : 0.004 + refresh }
+        check(!window.contains { $0 == nil } && window.suffix(50).allSatisfy { near($0, usual + refresh) },
+              "a longer way, as in a window, is not taken for a queue")
+
+        let fast = glass((0..<606).map { Double($0) / 60.6 + 0.001 }) { _ in 0.004 }
+        check((4...10).contains(fast.filter { $0 == nil }.count) && fast.allSatisfy { ($0 ?? 0) < 0.034 },
+              "a stream a little faster than the screen loses its surplus and never waits a whole refresh more")
+
+        check(near(glass(Array(hiccup.prefix(36))) { _ in 0.004 }.last!, usual + refresh), "a picture that gave way is shown in time when none follows")
+        check(near(glass(hiccup.prefix(35) + [3.005]) { _ in 0.004 }.last!, usual), "the first one after a pause is shown at once")
+    }
+
+    // MARK: - Numbers
+
+    static func statsTests() {
+        var stats = ViewStats()
+        check(stats.finish() == nil, "a view without pictures has no numbers")
+        var early = 0
+        for id in 0..<600 {
+            let now = 100 + Double(id) / 60
+            if stats.receive(id, at: now) != nil { early += 1 }
+            stats.decoded(in: 0.005)
+            if id == 300 { stats.drop(id) } else { stats.show(id, at: now + (id == 10 ? 0.05 : 0.02)) }
+            stats.show(id, at: now + 5) // Drawn again.
+        }
+        let ten = stats.receive(600, at: 110)
+        check(early == 0 && ten?.received == 600 && ten?.shown == 599 && ten?.dropped == 1, "counts every picture once, in ten seconds")
+        check(ten?.words == "59.9 pictures a second in 10.0 s (600 received, 1 dropped), received to shown 20.0 ms (worst 50.0), decoding 5.0 ms",
+              "says how fast and how late they were in one line")
+        stats.show(600, at: 110.02)
+        let one = stats.receive(601, at: 500)
+        check(one?.received == 1 && one?.shown == 1 && (one?.seconds ?? 1) < 0.1, "a pause is part of no period")
+        stats.hidden()
+        stats.show(601, at: 9000)
+        let last = stats.finish()
+        check(last?.received == 1 && last?.shown == 0 && last?.dropped == 1 && last?.words == "0.0 pictures a second in 0.0 s (1 received, 1 dropped)",
+              "a picture of a hidden window has no delay")
+        check(stats.finish() == nil, "the end is reported once")
+    }
+
+    // MARK: - Sound
+
+    static func tone(_ at: Int) -> Float { 0.5 * sinf(2 * .pi * 440 * Float(at % 4800) / 48000) }
+    // The tone repeats after 20 messages.
+    static let blocks: [Data] = (0..<20).map { block in
+        (240 * block..<240 * (block + 1)).reduce(into: Data()) { data, at in
+            for _ in 0..<2 { withUnsafeBytes(of: Int16(tone(at) * 32767).littleEndian) { data.append(contentsOf: $0) } }
+        }
+    }
+    static func sound(_ position: UInt32, _ samples: Data) -> Data {
+        withUnsafeBytes(of: position.bigEndian) { Data("LAU1".utf8) + Data($0) + samples }
+    }
+
+    // A player that takes 512 frames at a time, by its own clock, and the
+    // other computer's messages of 240, by another one.
+    struct Ear {
+        var buffer = SoundBuffer()
+        var first: UInt32 = 0
+        let clock: Double
+        var now = 0.0, origin = 0.0, sent = 0, owed = 0.0
+        var previous: Float = 0, step: Float = 0, loudness = 0.0, rate = 1.0
+
+        init(clock: Double = 1, first: UInt32 = 0) { (self.clock, self.first) = (clock, first) }
+
+        // `stalled`: nothing arrives meanwhile, and then all of it at once.
+        mutating func listen(_ seconds: Double, stalled: Bool = false) {
+            var left = [Float](repeating: 0, count: 1024), right = left
+            for _ in 0..<Int(seconds * 48000 / 512) {
+                now += 512.0 / 48000
+                while !stalled, origin + Double(sent + 1) * 240 / (48000 * clock) <= now {
+                    buffer.write(SoundMessage(sound(first &+ UInt32(240 * sent), blocks[sent % 20]))!)
+                    sent += 1
+                }
+                owed += 512 * rate
+                let count = Int(owed)
+                owed -= Double(count)
+                rate = left.withUnsafeMutableBufferPointer { left in
+                    right.withUnsafeMutableBufferPointer { right in
+                        buffer.read(count, left.baseAddress!, right.baseAddress!)
+                    }
+                }
+                for frame in 0..<count {
+                    step = max(step, abs(left[frame] - previous))
+                    previous = left[frame]
+                    loudness += Double(abs(previous))
+                }
+            }
+        }
+        // The tone itself moves by 0.029 from one sample to the next, a fade adds less than 0.005.
+        var isSmooth: Bool { step < 0.035 }
+        var isOnTime: Bool { abs(Double(buffer.level) - buffer.spare) < 300 }
+    }
+
+    static func soundTests() {
+        let message = SoundMessage(sound(0x0102_0304, blocks[0]))
+        check(message?.position == 0x0102_0304 && message?.samples == blocks[0], "reads a sound message")
+        for (payload, why) in [(sound(1, Data()), "no samples"), (sound(1, Data(count: 6)), "half a frame"),
+                               (annexB([[0x65, 0x88, 0x80]]), "a picture"), (Data("LAU1".utf8), "no position")] {
+            check(SoundMessage(payload) == nil, "refuses sound with \(why)")
+        }
+
+        var plain = SoundBuffer(), left = [Float](repeating: 1, count: 512), right = left
+        check(plain.read(512, &left, &right) == 1 && left.allSatisfy { $0 == 0 }, "nothing has come yet: silence")
+        for block in 0..<10 { plain.write(SoundMessage(sound(UInt32(240 * block), blocks[block]))!) }
+        _ = plain.read(512, &left, &right)
+        // Of 2400 frames, 512 for this read and 480 to spare: the older ones are left out.
+        check(left[0] == 0 && abs(left[300] - tone(1408 + 300)) < 0.0001 && left[300] == right[300] && plain.level == 480,
+              "starts with a fade, about 20 ms behind the newest sound")
+
+        var ear = Ear(clock: 1.0001)
+        ear.listen(60)
+        check(ear.isSmooth && ear.isOnTime && ear.buffer.underruns == 0 && abs(ear.rate - 1.0001) < 0.0002,
+              "follows a clock that is a ten-thousandth faster")
+        check(ear.buffer.spare == 480, "and keeps the buffer small")
+
+        ear.listen(0.065, stalled: true)
+        ear.listen(1)
+        let grown = ear.buffer.spare
+        check(ear.buffer.underruns == 1 && grown > 1400 && grown <= 1440, "sound that comes too late makes the buffer larger, once")
+        check(ear.isSmooth && ear.isOnTime, "it fades out and in again, and what came late is left out")
+        ear.listen(20)
+        check(ear.buffer.spare < grown - 80 && ear.buffer.spare > 480 && ear.isOnTime, "the buffer shrinks slowly again")
+
+        ear.listen(0.4, stalled: true) // Nothing plays there; its positions run on.
+        ear.origin += 0.4
+        ear.first &+= 19200
+        ear.listen(1)
+        check(ear.buffer.underruns == 1 && ear.isSmooth && ear.isOnTime, "a pause of the other computer is no late sound")
+
+        ear.origin -= 0.1 // 100 ms come at once.
+        ear.listen(0.5)
+        check(ear.buffer.underruns == 1 && ear.isSmooth && ear.isOnTime, "far too much sound is skipped, without a click")
+
+        ear.sent += 10 // 50 ms are missing.
+        ear.origin -= 0.05
+        ear.listen(0.5)
+        check(ear.isSmooth, "the ends beside a missing part are joined without a click")
+        check(ear.buffer.takeUnderruns() >= 1 && ear.buffer.underruns == 0, "underruns are counted for one period at a time")
+
+        var plainEar = Ear(), wrapping = Ear(first: .max - 1000)
+        plainEar.listen(1)
+        wrapping.listen(1)
+        check(plainEar.loudness > 0 && plainEar.loudness == wrapping.loudness, "the position may wrap")
+
+        ear.buffer.clear()
+        check(ear.buffer.level == 0, "a muted view keeps no sound for later")
     }
 
     // MARK: - Keyboard

@@ -173,7 +173,7 @@ xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos
     "$HERE/sources/Wire.swift" "$HERE/sources/PairingCode.swift" "$HERE/sources/PairingWire.swift" \
     "$HERE/sources/HidHelperProtocol.swift" "$HERE/sources/KeyMap.swift" \
     "$HERE/sources/VirtualKeyboardClient.swift" "$HERE/sources/Input.swift" \
-    "$HERE/sources/ViewerCore.swift" "$HERE/sources/ViewerInput.swift" \
+    "$HERE/sources/ViewerCore.swift" "$HERE/sources/ViewerInput.swift" "$HERE/sources/ViewerAudio.swift" \
     "$HERE/tests/ViewerTests.swift" -o "$OUT/tests/viewer-tests"
 "$OUT/tests/viewer-tests"
 

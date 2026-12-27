@@ -115,16 +115,14 @@ final class ViewerDecoder {
     }
 
     private func sampleBuffer(_ bytes: Data) throws -> CMSampleBuffer {
-        var block: CMBlockBuffer?
+        // The picture's own memory, kept until VideoToolbox is done with it.
+        let kept = bytes as NSData
+        var size = kept.length
+        let block = try CMBlockBuffer(
+            buffer: UnsafeMutableRawBufferPointer(start: UnsafeMutableRawPointer(mutating: kept.bytes), count: size),
+            deallocator: { _, _ in withExtendedLifetime(kept) {} })
         var sample: CMSampleBuffer?
-        var size = bytes.count
-        guard CMBlockBufferCreateWithMemoryBlock(
-                allocator: nil, memoryBlock: nil, blockLength: size, blockAllocator: nil, customBlockSource: nil,
-                offsetToData: 0, dataLength: size, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr,
-              let block,
-              bytes.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(
-                with: $0.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: size) }) == noErr,
-              CMSampleBufferCreateReady(
+        guard CMSampleBufferCreateReady(
                 allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: 1, sampleTimingEntryCount: 0,
                 sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr,
               let sample else { throw SenderError("Could not build a sample of \(size) bytes") }
@@ -180,6 +178,7 @@ final class ViewerDecoder {
             let size = CMVideoFormatDescriptionGetDimensions(format)
             throw SenderError("This Mac has no \(hardware ? "hardware " : "")decoder for this stream at \(size.width) x \(size.height) (\(status))")
         }
+        // The default, said on purpose. MaximizePowerEfficiency, which may slow decoding down, stays unset.
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         return session
     }

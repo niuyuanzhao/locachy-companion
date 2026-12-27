@@ -20,7 +20,8 @@ enum Wire {
     // {"type":"frameShown"}, in order, once it has presented or dropped it. At
     // most this many video messages are unacknowledged: one on the wire or
     // decoding, one queued. EXTDISPLAY_FRAME_WINDOW in extdisplay-protocol.h
-    // is the same contract.
+    // is the same contract. In a view the other computer sends: it measures
+    // how many it needs, up to 16, and nothing here counts on a number.
     static let frameWindow = 2
     // EXTDISPLAY_DIM_*, EXTDISPLAY_PIXELS_MAX and EXTDISPLAY_FPS_MAX in extdisplay-protocol.h.
     static let sides = 64...8192

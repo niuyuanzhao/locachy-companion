@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The parts of a view (another computer's picture in a window here) that need
 // no window, GPU or connection: sizes and their pacing, the messages, access
-// units, acknowledgements and colour.
+// units, acknowledgements, the way to the glass, numbers and colour.
 import Foundation
 import simd
 
@@ -132,6 +132,7 @@ struct ViewerProfile: Equatable {
 
     let input: Set<String>
     let displayConfig: Bool
+    let sound: Bool
 
     static func hello(_ request: DisplayRequest, videoCaps: [String], host: String) -> [String: Any] {
         let side = Wire.sides.upperBound
@@ -143,7 +144,8 @@ struct ViewerProfile: Equatable {
             "videoCaps": videoCaps.map {
                 ["codec": $0, "maxWidth": side, "maxHeight": side, "maxFrameRate": request.rate] as [String: Any]
             },
-            "input": Wire.capabilities + optionalInput
+            "input": Wire.capabilities + optionalInput,
+            "audio": [SoundMessage.format]
         ]) { $1 }
     }
 
@@ -154,6 +156,7 @@ struct ViewerProfile: Equatable {
         }
         self.input = Set(input)
         displayConfig = object["displayConfig"] == nil ? false : try Wire.boolean(object, "displayConfig")
+        sound = object["audio"] as? String == SoundMessage.format
     }
 }
 
@@ -206,9 +209,12 @@ enum ViewUnavailable: String {
 // picture was presented or dropped. Pictures are presented in order, but one
 // can be dropped (a decoding error) while an earlier one still waits for the
 // screen, so a message is acknowledged only after all before it.
-// While nobody can see the window the acknowledgements are held back: that
-// closes the sender's frame window (Wire.frameWindow), so it stops encoding and
-// sending until they come. Neither end has a deadline for them; pings go on.
+// The sender reads the delay from capture to glass off them, and has only as
+// many pictures under way as that delay needs, 2 to 16: an acknowledgement
+// before the glass would hide the wait there, and one after it costs no rate.
+// While nobody can see the window they are held back: with that many under way
+// the sender stops encoding and sending until they come. Neither end has a
+// deadline for them; pings go on.
 struct FrameLedger {
     private(set) var received = 0
     private(set) var acknowledged = 0
@@ -252,6 +258,120 @@ struct FrameLedger {
         guard !paused else { return 0 }
         defer { acknowledged = settled }
         return settled - acknowledged
+    }
+}
+
+// Drawn pictures reach the glass one at each refresh, in the order they were
+// drawn. When two come at once after a hiccup the second waits a refresh
+// longer, and so does every one after it for as long as they come at the
+// screen's rate. Leaving one out takes that wait away.
+struct GlassQueue {
+    // Late pictures in a row before one is left out: more than the two that
+    // can still be on their way, so that the last one tells whether it helped.
+    static let patience = 3
+
+    private var shortest: TimeInterval? // From drawing to the glass.
+    private var late = 0
+    private var tried: TimeInterval? // How long it took when one was left out for the last time.
+    private var leaving = false
+
+    // A picture reached the glass. `behind`: when it was drawn another one had not.
+    mutating func reached(after delay: TimeInterval, behind: Bool, refresh: TimeInterval) {
+        // The wait for the refresh itself is up to one refresh. A twentieth less, because the two clocks drift.
+        let long = shortest.map { delay > $0 + 0.95 * refresh } ?? false
+        guard behind, long else {
+            // With nothing in front, a long way is the way: in a window instead of full screen, say.
+            shortest = long ? delay : min(shortest ?? delay, delay)
+            (late, tried) = (0, nil)
+            return
+        }
+        late += 1
+        guard late == Self.patience else { return }
+        late = 0
+        if let tried, delay > tried - refresh / 2 {
+            // It changed nothing, so here too the way itself is longer.
+            (shortest, self.tried) = (delay, nil)
+        } else {
+            (tried, leaving) = (delay, true)
+        }
+    }
+
+    // Asked for every new picture. True: it gives way to the next one, if that
+    // comes in time. After a pause nothing is in front any more, and it does not.
+    mutating func leavesOut(behind: Bool) -> Bool {
+        defer { leaving = false }
+        return leaving && behind
+    }
+}
+
+// What a view did, for the log. Nothing is timed for it: a period ends with the
+// first picture after ten seconds, or with the view.
+struct ViewStats {
+    static let period: TimeInterval = 10
+
+    struct Numbers: Equatable {
+        let seconds: TimeInterval
+        let received: Int, shown: Int, dropped: Int
+        // From the whole picture received to the glass, and the part of it that decoding took.
+        let median: TimeInterval, worst: TimeInterval, decoding: TimeInterval
+
+        var words: String {
+            let rate = String(format: "%.1f pictures a second in %.1f s (%d received, %d dropped)",
+                              Double(shown) / max(1, seconds), seconds, received, dropped)
+            guard shown > 0 else { return rate }
+            return rate + String(format: ", received to shown %.1f ms (worst %.1f), decoding %.1f ms",
+                                 median * 1000, worst * 1000, decoding * 1000)
+        }
+    }
+
+    private var start: TimeInterval?
+    private var last: TimeInterval = 0
+    private var waiting: [Int: TimeInterval] = [:] // Received, and neither shown nor dropped yet.
+    private var received = 0, dropped = 0
+    private var delays: [TimeInterval] = [], decoding: [TimeInterval] = []
+
+    // Returns the period that this picture ends.
+    mutating func receive(_ id: Int, at now: TimeInterval) -> Numbers? {
+        var ended: Numbers?
+        if let start, now - start >= Self.period {
+            // A pause belongs to no period.
+            ended = numbers(until: now - last < 1 ? now : last)
+        }
+        if start == nil { start = now }
+        last = max(last, now)
+        received += 1
+        waiting[id] = now
+        return ended
+    }
+
+    mutating func decoded(in time: TimeInterval) { decoding.append(time) }
+
+    mutating func show(_ id: Int, at time: TimeInterval) {
+        guard let came = waiting.removeValue(forKey: id) else { return } // Drawn again.
+        delays.append(max(0, time - came))
+        last = max(last, time)
+    }
+
+    mutating func drop(_ id: Int) { if waiting.removeValue(forKey: id) != nil { dropped += 1 } }
+
+    // The window was hidden: what was under way has no delay to speak of.
+    mutating func hidden() {
+        dropped += waiting.count
+        waiting = [:]
+    }
+
+    mutating func finish() -> Numbers? {
+        guard start != nil else { return nil }
+        hidden()
+        return numbers(until: last)
+    }
+
+    private mutating func numbers(until end: TimeInterval) -> Numbers {
+        func median(_ values: [TimeInterval]) -> TimeInterval { values.isEmpty ? 0 : values.sorted()[values.count / 2] }
+        let result = Numbers(seconds: end - (start ?? end), received: received, shown: delays.count, dropped: dropped,
+                             median: median(delays), worst: delays.max() ?? 0, decoding: median(decoding))
+        (start, received, dropped, delays, decoding) = (nil, 0, 0, [], [])
+        return result
     }
 }
 

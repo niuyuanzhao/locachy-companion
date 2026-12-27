@@ -169,6 +169,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     }
 
     var softwareDecoding = false { didSet { if softwareDecoding != oldValue { setTitle() } } }
+    var soundFailure: String? { didSet { if soundFailure != oldValue { setTitle() } } }
     var capsLockNegotiated: Bool {
         get { picture.keys.capsLockNegotiated }
         set { picture.keys.capsLockNegotiated = newValue }
@@ -265,6 +266,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     private func setTitle() {
         let state = [softwareDecoding ? "decoded in software" : nil,
+                     soundFailure.map { "no sound: \($0)" },
                      picture.captured ? "press ⌃⌥⌘C to release the pointer" : nil].compactMap { $0 }
         title = ([name] + state).joined(separator: " — ")
     }
@@ -274,7 +276,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     private var takesInput: Bool { picture.takesInput && isKeyWindow && attachedSheet == nil }
 
     private func geometryChanged() {
-        surface.resize(picture.pixelSize, scale: backingScaleFactor)
+        surface.resize(picture.pixelSize, scale: backingScaleFactor, refresh: screen?.minimumRefreshInterval ?? 1 / 60)
         onGeometry?()
     }
 

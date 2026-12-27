@@ -98,6 +98,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
         var linkLabel: String? { (session?.choice ?? choice)?.rank.label ?? offer?.rank.label }
         var showsScreen: Bool { storedPeer?.showsScreen == true }
+        var playsSound: Bool { storedPeer?.playsSound != false }
         // The receiver offers its screen to this Mac now.
         var canView: Bool { view != nil || viewChoice != nil }
         var inSendMode: Bool { (view?.choice ?? viewChoice)?.asksNow == true }
@@ -136,6 +137,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let forgetButton = NSButton(title: "Forget", target: nil, action: nil)
     private let retryButton = NSButton(title: "Rescan", target: nil, action: nil)
     private let viewSwitch = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    private let soundSwitch = NSButton(checkboxWithTitle: "Sound", target: nil, action: nil)
     private let recording = NSButton(title: "Allow Screen Recording…", target: nil, action: nil)
     private let accessibility = NSButton(title: "Allow Accessibility…", target: nil, action: nil)
 
@@ -617,6 +619,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 show.representedObject = peer.hostID
                 show.state = row.showsScreen ? .on : .off
                 submenu.addItem(show)
+                let sound = NSMenuItem(title: "Sound", action: #selector(menuSoundPressed(_:)), keyEquivalent: "")
+                sound.target = self
+                sound.representedObject = peer.hostID
+                sound.state = row.playsSound ? .on : .off
+                submenu.addItem(sound)
             }
             item.submenu = submenu
             menu.addItem(item)
@@ -687,6 +694,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         recording.target = self; recording.action = #selector(recordingPressed)
         accessibility.target = self; accessibility.action = #selector(accessibilityPressed)
         viewSwitch.target = self; viewSwitch.action = #selector(viewSwitchPressed)
+        soundSwitch.target = self; soundSwitch.action = #selector(soundSwitchPressed)
         let localNetwork = NSButton(title: "Local Network settings…", target: self, action: #selector(networkPressed))
 
         let permissionButtons = NSStackView(views: [recording, accessibility, localNetwork])
@@ -697,7 +705,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         actions.orientation = .horizontal
         actions.spacing = 8
 
-        let stack = NSStackView(views: [title, note, status, scroll, permissions, permissionButtons, viewSwitch, actions])
+        let view = NSStackView(views: [viewSwitch, soundSwitch])
+        view.orientation = .horizontal
+        view.spacing = 16
+
+        let stack = NSStackView(views: [title, note, status, scroll, permissions, permissionButtons, view, actions])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 12
@@ -1042,6 +1054,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         viewSwitch.title = viewed.map { "Show \(displayName(for: $0))'s screen" } ?? "Show a paired receiver's screen"
         viewSwitch.state = viewed?.showsScreen == true ? .on : .off
         viewSwitch.isEnabled = viewed != nil
+        soundSwitch.state = viewed?.playsSound == true ? .on : .off
+        soundSwitch.isEnabled = viewed != nil
         pairButton.isEnabled = true
         retryButton.isEnabled = true
         updateStatusItem()
@@ -1288,6 +1302,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private func makeView(for choice: ReceiverChoice, peer: StoredPeer, endpoint: ReceiverEndpoint) throws -> ViewSession {
         let key = choice.sessionKey, name = receiverName(choice)
         let view = try ViewSession(endpoint: endpoint, peer: peer, name: name)
+        view.playsSound = storedPeers.first { $0.hostID == peer.hostID }?.playsSound != false
         view.onConnectAgain = { [weak self] in self?.openView(key) }
         view.onDismissed = { [weak self] in
             // The switch stays on: the view is dialed on, unseen.
@@ -1544,15 +1559,28 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         for key in Array(endedViews.keys) where !wantsView(key) { closeView(key) }
     }
 
-    // "Show NAME's screen", remembered with the pairing.
-    private func switchView(_ on: Bool, hostID: String) {
-        guard let index = storedPeers.firstIndex(where: { $0.hostID == hostID }) else { return }
-        storedPeers[index].showsScreen = on
+    // A switch of a receiver's screen, remembered with the pairing.
+    private func remember(_ choice: WritableKeyPath<StoredPeer, Bool?>, _ on: Bool, hostID: String) -> Bool {
+        guard let index = storedPeers.firstIndex(where: { $0.hostID == hostID }) else { return false }
+        storedPeers[index][keyPath: choice] = on
         do {
-            try peerStore.setShowsScreen(on, hostID: hostID)
+            try peerStore.set(choice, on, hostID: hostID)
         } catch {
             showNotice("The switch works now, but could not be remembered: \(error)", isError: true)
         }
+        return true
+    }
+
+    // "Sound", of the view that is open and of the next ones.
+    private func switchSound(_ on: Bool, hostID: String) {
+        guard remember(\.playsSound, on, hostID: hostID) else { return }
+        sessions[ReceiverChoice.viewKey(ReceiverChoice.pairedKey(hostID))]?.view?.playsSound = on
+        rebuildRows()
+    }
+
+    // "Show NAME's screen".
+    private func switchView(_ on: Bool, hostID: String) {
+        guard remember(\.showsScreen, on, hostID: hostID) else { return }
         let key = ReceiverChoice.viewKey(ReceiverChoice.pairedKey(hostID))
         if on {
             openView(key)
@@ -1584,6 +1612,15 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     @objc private func menuViewPressed(_ sender: NSMenuItem) {
         if let hostID = sender.representedObject as? String { switchView(sender.state != .on, hostID: hostID) }
+    }
+
+    @objc private func menuSoundPressed(_ sender: NSMenuItem) {
+        if let hostID = sender.representedObject as? String { switchSound(sender.state != .on, hostID: hostID) }
+    }
+
+    @objc private func soundSwitchPressed() {
+        guard let peer = rows.first(where: { $0.key == selectedKey })?.storedPeer else { return }
+        switchSound(soundSwitch.state == .on, hostID: peer.hostID)
     }
 
     @objc private func viewSwitchPressed() {
