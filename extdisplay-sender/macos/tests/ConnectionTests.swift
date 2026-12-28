@@ -197,7 +197,8 @@ enum ConnectionTests {
         _ = "2001:db8::1".withCString { inet_pton(AF_INET6, $0, &addr.sin6_addr) }
         check(DiscoveryProfile.address(addr, on: 4) == nil, "rejects global IPv6 advertisements")
         let link = CableLink(name: "wiredA", index: 4, bridged: false).receiverLink
-        let lanLink = ReceiverLink(name: "wifi", index: 8, kind: .lan)
+        let lanLink = ReceiverLink(name: "wired", index: 8, kind: .lan)
+        let wifiLink = ReceiverLink(name: "wifi", index: 7, kind: .lan, wireless: true)
         let hostID = "host-aaaaaaaa"
         let peer = StoredPeer(hostID: hostID, displayName: "Receiver", identity: "locachy-peer-legacy",
                               pskBase32: "77777777777777777777777774", createdAt: "", lastUsedAt: "")
@@ -310,7 +311,7 @@ enum ConnectionTests {
                                                         advertisement: wirelessAdvertisement).choice(matching: [peer]),
                    let otherWireless = ResolvedReceiver(name: "other-instance", link: lanLink, address: "fe80::6",
                                                         advertisement: wirelessAdvertisement).choice(matching: [otherPeer]) {
-                    check(cableOffer.rank == .cable && lanOffer.rank == .wiredLAN && wirelessOffer.rank == .wirelessLAN
+                    check(cableOffer.rank == .cable && lanOffer.rank == .wiredLAN && wirelessOffer.rank == .halfWirelessLAN
                           && wirelessOffer.peerKey == lanOffer.peerKey && wirelessOffer.id != lanOffer.id,
                           "two publications under different instance names on one link are one paired receiver by its credential tag, ranked cable, wired LAN, wireless LAN")
                     check(ReceiverRouting.preferred([wirelessOffer, lanOffer]) == [lanOffer]
@@ -328,6 +329,23 @@ enum ConnectionTests {
                     check(ReceiverRouting.preferred([wirelessOffer]) == [wirelessOffer]
                           && ReceiverRouting.canDial(wirelessOffer, beside: nil),
                           "falls back to the wireless endpoint only once the better ones and their connection are gone")
+                    // This Mac on both Ethernet and Wi-Fi, the receiver on either: fewer wireless ends first.
+                    if let macWireless = ResolvedReceiver(name: lanOffer.name, link: wifiLink, address: lanOffer.address,
+                                                          advertisement: lanAdvertisement).choice(matching: [peer]),
+                       let bothWireless = ResolvedReceiver(name: wirelessOffer.name, link: wifiLink, address: wirelessOffer.address,
+                                                           advertisement: wirelessAdvertisement).choice(matching: [peer]) {
+                        check(macWireless.rank == .halfWirelessLAN && bothWireless.rank == .wirelessLAN
+                              && ReceiverRouting.preferred([macWireless, lanOffer]) == [lanOffer]
+                              && ReceiverRouting.preferred([bothWireless, wirelessOffer]) == [wirelessOffer]
+                              && ReceiverRouting.preferred([bothWireless, macWireless]) == [macWireless],
+                              "reaches a receiver over this Mac's Ethernet before its Wi-Fi, whichever was discovered first")
+                        check(ReceiverRouting.canDial(lanOffer, beside: macWireless) && ReceiverRouting.canDial(wirelessOffer, beside: bothWireless)
+                              && !ReceiverRouting.canDial(macWireless, beside: lanOffer) && !ReceiverRouting.canDial(bothWireless, beside: wirelessOffer)
+                              && !ReceiverRouting.canDial(macWireless, beside: wirelessOffer) && !ReceiverRouting.canDial(wirelessOffer, beside: macWireless),
+                              "moves from this Mac's Wi-Fi to its Ethernet, never back and never between equal paths")
+                        check(macWireless.opening == lanOffer.opening && bothWireless.opening == wirelessOffer.opening,
+                              "this Mac's interface does not change which opening of the receiver an offer belongs to")
+                    } else { check(false, "resolve the offers on this Mac's Wi-Fi") }
                     // An endpoint whose path did not answer is skipped while its receiver has another.
                     let cableDead = { (offer: ReceiverChoice) in offer.endpointKey == cableOffer.endpointKey }
                     check(ReceiverRouting.preferred([cableOffer, lanOffer, wirelessOffer], skipping: cableDead) == [lanOffer]
@@ -404,7 +422,7 @@ enum ConnectionTests {
                     // Send mode: dialed whatever the switch says, until the person closes the picture.
                     func sendMode(_ name: String, wireless: Bool = false) -> ReceiverChoice {
                         ReceiverChoice(name: name, link: lanLink, address: "fe80::2", port: DiscoveryProfile.port, credential: .paired(peer),
-                                       rank: wireless ? .wirelessLAN : .wiredLAN, role: .view, asksNow: true)
+                                       wireless: wireless, role: .view, asksNow: true)
                     }
                     let opening = sendMode("LOCachy-00112233445566ff"), wireless = sendMode("LOCachy-ffeeddccbbaa9900", wireless: true)
                     let next = sendMode("LOCachy-8899aabbccddeeff")
@@ -425,7 +443,7 @@ enum ConnectionTests {
                     // Leaving the mode against losing the link: 8 is the network here, 4 the cable.
                     var modes = SendModes()
                     var overCable = ReceiverChoice(name: opening.name, link: link, address: "fe80::1", port: DiscoveryProfile.port,
-                                                   credential: .paired(peer), rank: .cable, role: .view, asksNow: true)
+                                                   credential: .paired(peer), role: .view, asksNow: true)
                     let key = overCable.sessionKey
                     check(!modes.asks(key) && !modes.update([overCable]) && modes.asks(key), "an offer with n asks for the screen")
                     check(modes.update([]) && modes.asks(key), "an offer that went away is undecided until the links were checked")
@@ -481,7 +499,7 @@ enum ConnectionTests {
                                                     advertisement: wirelessWindow).pairingOffer(matching: [wrongPeer]),
                let otherOffer = ResolvedReceiver(name: "pair-instance", link: otherLink, address: "fe80::8",
                                                  advertisement: otherWindow).pairingOffer(matching: [wrongPeer]) {
-                check(wirelessOffer.key == wiredOffer.key && wiredOffer.rank == .wiredLAN && wirelessOffer.rank == .wirelessLAN
+                check(wirelessOffer.key == wiredOffer.key && wiredOffer.rank == .wiredLAN && wirelessOffer.rank == .halfWirelessLAN
                       && ReceiverRouting.preferred([wirelessOffer, wiredOffer]) == [wiredOffer]
                       && ReceiverRouting.preferred([wiredOffer, wirelessOffer]) == [wiredOffer],
                       "two publications with different instance names and the same nonce are one pairing offer, at the endpoint without w")

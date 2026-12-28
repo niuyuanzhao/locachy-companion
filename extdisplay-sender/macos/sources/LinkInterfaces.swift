@@ -9,6 +9,8 @@ struct ReceiverLink: Equatable {
     let name: String
     let index: UInt32
     let kind: LinkKind
+    // The system's interface type says so: every BSD name is enX.
+    var wireless = false
 }
 
 struct CableLink: Equatable, Hashable {
@@ -223,17 +225,20 @@ enum LinkInterfaces {
             }
         }
         var snapshot = classify(list, thunderbolt: Set(tbPorts.keys), members: bridges)
-        let ordinary = Set((SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []).compactMap { interface -> String? in
+        var isWireless: [String: Bool] = [:] // Wi-Fi and Ethernet, no other type
+        for interface in SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? [] {
             guard let type = SCNetworkInterfaceGetInterfaceType(interface),
                   type == kSCNetworkInterfaceTypeIEEE80211 || type == kSCNetworkInterfaceTypeEthernet,
-                  SCNetworkInterfaceGetInterface(interface) == nil else { return nil }
-            return SCNetworkInterfaceGetBSDName(interface) as String?
-        })
+                  SCNetworkInterfaceGetInterface(interface) == nil,
+                  let name = SCNetworkInterfaceGetBSDName(interface) as String? else { continue }
+            isWireless[name] = type == kSCNetworkInterfaceTypeIEEE80211
+        }
         let bridgeMembers = Set(bridges.values.joined())
-        snapshot.lanLinks = list.filter {
-            $0.ready && !$0.bridge && $0.index != 0 && tbPorts[$0.name] == nil
-                && lanCandidates.contains($0.name) && ordinary.contains($0.name) && !bridgeMembers.contains($0.name)
-        }.map { ReceiverLink(name: $0.name, index: $0.index, kind: .lan) }.sorted { $0.name < $1.name }
+        snapshot.lanLinks = list.compactMap {
+            guard $0.ready, !$0.bridge, $0.index != 0, tbPorts[$0.name] == nil, lanCandidates.contains($0.name),
+                  !bridgeMembers.contains($0.name), let wireless = isWireless[$0.name] else { return nil }
+            return ReceiverLink(name: $0.name, index: $0.index, kind: .lan, wireless: wireless)
+        }.sorted { $0.name < $1.name }
         var activeConnections = Set<UInt64>()
         var multiPeerPorts: [String: PeerPortCounts] = [:]
         for (name, status) in tbPorts {
@@ -258,7 +263,7 @@ enum LinkInterfaces {
                 throw SenderError("The selected Thunderbolt path is no longer ready. " + snapshot.message)
             }
         case .lan:
-            guard snapshot.lanLinks.contains(ReceiverLink(name: endpoint.interface, index: endpoint.interfaceIndex, kind: .lan)) else {
+            guard snapshot.lanLinks.contains(where: { $0.name == endpoint.interface && $0.index == endpoint.interfaceIndex }) else {
                 throw SenderError("The selected LAN interface no longer has a verified Wi-Fi or Ethernet IPv6 link-local path")
             }
         }

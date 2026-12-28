@@ -3,30 +3,39 @@ import Darwin
 import dnssd
 import Foundation
 
-// For one receiver: the cable, then a wired LAN endpoint, then a wireless LAN
-// endpoint (TXT `w=1`). A lower rank is dialed first.
+// For one receiver: the cable, then the LAN path with fewer wireless ends. Both
+// computers have one: this Mac's by its interface type, the receiver's by TXT
+// `w=1`. A lower rank is dialed first.
 enum EndpointRank: Int, Comparable {
-    case cable, wiredLAN, wirelessLAN
+    case cable, wiredLAN, halfWirelessLAN, wirelessLAN
 
-    init(_ link: LinkKind, wireless: Bool) {
-        self = link == .cable ? .cable : wireless ? .wirelessLAN : .wiredLAN
+    init(_ link: ReceiverLink, wireless: Bool) {
+        self = link.kind == .cable ? .cable
+            : link.wireless && wireless ? .wirelessLAN
+            : link.wireless || wireless ? .halfWirelessLAN : .wiredLAN
     }
 
     var label: String {
         switch self {
         case .cable: return "cable"
         case .wiredLAN: return "wired network"
-        case .wirelessLAN: return "wireless network"
+        case .halfWirelessLAN, .wirelessLAN: return "wireless network"
         }
     }
 
     static func < (lhs: Self, rhs: Self) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
-// One endpoint of a receiver: `receiverKey` names the receiver across its endpoints.
+// One endpoint of a receiver: `receiverKey` names the receiver across its
+// endpoints, `wireless` is the receiver's own interface.
 protocol RankedEndpoint {
     var receiverKey: String { get }
-    var rank: EndpointRank { get }
+    var link: ReceiverLink { get }
+    var wireless: Bool { get }
+}
+
+extension RankedEndpoint {
+    var rank: EndpointRank { EndpointRank(link, wireless: wireless) }
 }
 
 struct ReceiverChoice: Equatable, RankedEndpoint {
@@ -61,7 +70,7 @@ struct ReceiverChoice: Equatable, RankedEndpoint {
     let address: String
     let port: UInt16
     let credential: Credential
-    let rank: EndpointRank
+    var wireless = false
     var role = SessionRole.display
     // A receiver in send mode: its screen wants to be shown now.
     var asksNow = false
@@ -70,7 +79,7 @@ struct ReceiverChoice: Equatable, RankedEndpoint {
     // stays when the offer goes out again with a new nonce (a pairing window, a
     // new pairing). On a wireless interface its token is complemented.
     var opening: String {
-        guard rank == .wirelessLAN, let token = Wire.decodeHex(String(name.suffix(16))) else { return name }
+        guard wireless, let token = Wire.decodeHex(String(name.suffix(16))) else { return name }
         return name.dropLast(16) + Wire.hex(Data(token.map(~)))
     }
 
@@ -171,7 +180,7 @@ struct PairingOffer: Equatable, RankedEndpoint {
     let address: String
     let nonce: Data
     let receiverName: String
-    let rank: EndpointRank
+    let wireless: Bool
 
     // One receiver's publications (wired and wireless under different instance
     // names, on any link) share the offer's nonce; never derived from a stored
@@ -188,13 +197,11 @@ struct ResolvedReceiver {
     let address: String
     let advertisement: DiscoveryAdvertisement
 
-    var rank: EndpointRank { EndpointRank(link.kind, wireless: advertisement.wireless) }
-
     func pairingOffer(matching peers: [StoredPeer]) -> PairingOffer? {
         guard link.kind == .lan, let receiverName = advertisement.pairName,
               !peers.contains(where: { $0.matches(advertisement) }) else { return nil }
         return PairingOffer(instance: name, link: link, address: address, nonce: advertisement.nonce,
-                            receiverName: receiverName, rank: rank)
+                            receiverName: receiverName, wireless: advertisement.wireless)
     }
 
     // The receiver's screen is offered only to a paired Mac, never for the
@@ -216,7 +223,7 @@ struct ResolvedReceiver {
         }
         return credential.map {
             ReceiverChoice(name: name, link: link, address: address, port: DiscoveryProfile.port,
-                           credential: $0, rank: rank, role: role, asksNow: role == .view && advertisement.asksNow)
+                           credential: $0, wireless: advertisement.wireless, role: role, asksNow: role == .view && advertisement.asksNow)
         }
     }
 }

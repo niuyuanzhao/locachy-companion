@@ -466,27 +466,29 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         leaveDock()
     }
 
-    // Cable, then wired LAN, then wireless LAN: when a better-ranked endpoint of
-    // a connected receiver appears, the connection moves there. A worse one is
-    // dialed only after the better one is gone, or does not answer, and its
-    // connection has ended. ReceiverRouting.shouldMove knows about endpoints
-    // that did not answer.
+    // In the order of EndpointRank: when a better-ranked endpoint of a connected
+    // receiver appears, the connection moves there. A worse one is dialed only
+    // after the better one is gone, or does not answer, and its connection has
+    // ended. ReceiverRouting.shouldMove knows about endpoints that did not answer.
     private func moveToBetterEndpoint(_ choice: ReceiverChoice) {
         let key = choice.sessionKey
         guard !terminating, !authFailedKeys.contains(key), handoff[key] == nil,
               let current = sessions[key],
               ReceiverRouting.shouldMove(current.choice, to: choice, unreachable: unreachable,
                                          now: ProcessInfo.processInfo.systemUptime) else { return }
-        // Do not race two handshakes. Normal teardown redials the preferred
-        // endpoint. A view always moves that way: its window waits for the next connection.
-        if current.state == .connecting || current.view != nil {
+        // Do not race two handshakes, nor hold two slots while nothing is shown:
+        // a receiver counts them as two hosts to choose from. Normal teardown
+        // redials the preferred endpoint. A view always moves that way: its
+        // window waits for the next connection.
+        var redials = current.state == .connecting || current.view != nil
+        if case .held = current.state { redials = true }
+        if redials {
             stopSession(key, reason: "Receiver advertisement updated")
             return
         }
         if current.state == .releasing { return } // The receiver still needs to see the release.
-        // Leave the old connection open for the receiver's replaced frame or
-        // held-slot EOF. Keep it out of the primary slot so the existing dial
-        // guards still apply.
+        // Leave the old connection open for the receiver's replaced frame. Keep
+        // it out of the primary slot so the existing dial guards still apply.
         handoff[key] = current
         sessions.removeValue(forKey: key)
         startSession(for: choice)
@@ -1113,7 +1115,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         guard !authFailedKeys.contains(key), let next = choices.first(where: { $0.sessionKey == key }),
               !unreachable.contains(next.endpointKey, now: now) else { return }
         let path = failed.rank.label.prefix(1).uppercased() + failed.rank.label.dropFirst()
-        SenderLog.info("\(path) path to \(receiverName(failed)) did not answer; using the \(next.rank.label)")
+        SenderLog.info("\(path) path to \(receiverName(failed)) on \(failed.link.name) did not answer; using the \(next.rank.label) on \(next.link.name)")
         if sessions[key] == nil, lastAutoTried[key] != next {
             // Not dialed yet: an endpoint of the same rank kept the recorded backoff.
             resetRetry(for: key)
