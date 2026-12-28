@@ -865,7 +865,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func viewStatusText(_ item: RowItem) -> String? {
         guard item.canView || item.viewWanted else { return nil }
-        let text = item.view?.view?.state.words(reason: item.viewError) ?? item.viewError
+        let text = item.view?.view?.words(reason: item.viewError) ?? item.viewError
             ?? (item.viewWanted ? "waiting for its screen" : "can show its screen")
         return (item.view?.choice ?? item.viewChoice).map { "\(text) (\($0.rank.label))" } ?? text
     }

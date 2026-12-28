@@ -31,7 +31,7 @@ struct StreamSize: Equatable, CustomStringConvertible {
     }
 
     // A typed size is taken as it is or refused with the reason, never changed.
-    init(typed width: String, _ height: String) throws {
+    init(typed width: String, _ height: String, within limit: StreamLimit? = nil, of name: String = "") throws {
         func side(_ text: String, _ name: String) throws -> Int {
             guard let value = Int(text.trimmingCharacters(in: .whitespaces)), Wire.sides.contains(value),
                   value.isMultiple(of: 2) else {
@@ -44,7 +44,38 @@ struct StreamSize: Equatable, CustomStringConvertible {
         guard self.width * self.height <= Wire.maxPixels else {
             throw SenderError("\(self) has more than the \(Wire.maxPixels) pixels a stream can carry.")
         }
+        if let limit, !limit.holds(self.width, self.height) {
+            throw SenderError("\(self) is larger than \(name)'s GPU encodes, which is \(limit) at most.")
+        }
     }
+
+    // How much of a view the picture covers, from the top left, in the screen's
+    // pixels: one on one. Only in a view larger than the other computer encodes,
+    // which is a full screen, it is enlarged, as far as its proportions allow.
+    // The pixel or two that even sides cost are stretched away.
+    func shown(in view: CGSize, limit: StreamLimit?) -> CGSize {
+        let own = CGSize(width: width, height: height)
+        let factor = min(view.width / own.width, view.height / own.height)
+        guard let limit, !limit.holds(Int(view.width), Int(view.height)), factor > 1 else { return own }
+        func side(_ own: Double, _ view: Double) -> Double { view - own * factor < 3 * factor ? view : own * factor }
+        return CGSize(width: side(own.width, view.width), height: side(own.height, view.height))
+    }
+
+    // For the menu and the log: the size, and why it is no larger.
+    func words(_ limit: StreamLimit?) -> String {
+        limit?.isReached(by: self) == true ? "\(self), the most its GPU encodes" : description
+    }
+}
+
+// The largest sides the other computer's GPU encodes, from welcome. Without
+// them (an older LOCachy) only what a stream can carry is the limit.
+struct StreamLimit: Equatable, CustomStringConvertible {
+    let width: Int
+    let height: Int
+    var description: String { "\(width) x \(height)" }
+
+    func holds(_ width: Int, _ height: Int) -> Bool { width <= self.width && height <= self.height }
+    func isReached(by size: StreamSize) -> Bool { !holds(size.width + 2, size.height + 2) }
 }
 
 // What the viewer asks for, in hello and then in displayConfig.
@@ -57,6 +88,16 @@ struct DisplayRequest: Equatable {
         self.size = size
         self.scale = min(Wire.scales.upperBound, max(Wire.scales.lowerBound, scale))
         self.rate = min(Wire.frameRates.upperBound, max(Wire.frameRates.lowerBound, rate))
+    }
+
+    // More than the other computer encodes becomes the most of the same
+    // proportions. The scale follows, so that everything in the enlarged picture
+    // keeps its size; the other computer reduces a request in the same way.
+    func within(_ limit: StreamLimit?) -> DisplayRequest {
+        guard let limit, !limit.holds(size.width, size.height) else { return self }
+        let factor = min(Double(limit.width) / Double(size.width), Double(limit.height) / Double(size.height))
+        let most = StreamSize(fitting: Int((Double(size.width) * factor).rounded()), Int((Double(size.height) * factor).rounded()))
+        return DisplayRequest(size: most, scale: scale * Double(most.width) / Double(size.width), rate: rate)
     }
 
     var fields: [String: Any] {
@@ -76,6 +117,13 @@ struct RequestPacer {
     mutating func hello(_ request: DisplayRequest) {
         asked = request
         unanswered = true
+    }
+
+    // welcome named the limit: what was asked for before is answered within it,
+    // so the same request is not sent again in that form.
+    mutating func keep(within limit: StreamLimit?) {
+        asked = asked?.within(limit)
+        waiting = waiting?.within(limit)
     }
 
     // Returns the request to send now, if any.
@@ -132,6 +180,7 @@ struct ViewerProfile: Equatable {
 
     let input: Set<String>
     let displayConfig: Bool
+    let limit: StreamLimit?
     let sound: Bool
 
     static func hello(_ request: DisplayRequest, videoCaps: [String], host: String) -> [String: Any] {
@@ -156,6 +205,9 @@ struct ViewerProfile: Equatable {
         }
         self.input = Set(input)
         displayConfig = object["displayConfig"] == nil ? false : try Wire.boolean(object, "displayConfig")
+        limit = object["maxEncodeWide"] == nil && object["maxEncodeHigh"] == nil ? nil
+            : StreamLimit(width: try Wire.integer(object, "maxEncodeWide", Wire.sides),
+                          height: try Wire.integer(object, "maxEncodeHigh", Wire.sides))
         sound = object["audio"] as? String == SoundMessage.format
     }
 }

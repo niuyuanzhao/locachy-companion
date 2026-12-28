@@ -206,9 +206,10 @@ enum WirePointer {
         return result
     }
 
-    // `pixel` from the top left of the picture. Nil outside it, unless a held button drags on.
-    static func normalized(_ pixel: CGPoint, in size: StreamSize, clamped: Bool) -> CGPoint? {
-        let x = pixel.x / Double(size.width), y = pixel.y / Double(size.height)
+    // `pixel` from the top left of the picture, which covers `size` of the
+    // screen's. Nil outside it, unless a held button drags on.
+    static func normalized(_ pixel: CGPoint, in size: CGSize, clamped: Bool) -> CGPoint? {
+        let x = pixel.x / size.width, y = pixel.y / size.height
         guard clamped || ((0..<1).contains(x) && (0..<1).contains(y)) else { return nil }
         return CGPoint(x: min(1, max(0, x)), y: min(1, max(0, y)))
     }

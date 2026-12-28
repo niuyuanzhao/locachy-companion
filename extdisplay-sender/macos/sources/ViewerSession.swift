@@ -44,6 +44,7 @@ final class ViewSession {
     private var visible = false
     private var activity: (options: ProcessInfo.ActivityOptions, token: NSObjectProtocol)?
     private(set) var state = ViewState.connecting
+    private var told: StreamSize? // The size in the last words.
 
     // The stream: acknowledgements, decoding and what may be shown. On its own
     // queue, so neither the connection nor the main thread waits for a picture.
@@ -52,6 +53,7 @@ final class ViewSession {
     private var ledger = FrameLedger()
     private var stats = ViewStats()
     private var sendsSound = false      // The other computer agreed to it.
+    private var limit: StreamLimit?     // What it encodes at most.
     private var surface: ViewerSurface? // Nil once the session has ended: the window may show the next one's.
     private var config: StreamConfig?
     private var dark = false            // The other computer is locked.
@@ -119,6 +121,13 @@ final class ViewSession {
 
     // The person can see the window (or has it miniaturized), whatever it shows.
     var isOpen: Bool { window?.appeared == true }
+
+    // For the menu: how far the view has come, and what size its picture has.
+    func words(reason: String?) -> String {
+        let text = state.words(reason: reason)
+        guard state == .showing, let told else { return text }
+        return "\(text) at \(told.words(window?.limit))"
+    }
 
     // The owner's end that keeps the window for the next session: a move to a better link, say.
     func end(_ reason: String) {
@@ -244,8 +253,16 @@ final class ViewSession {
                 guard let self, let window = self.window, let size = self.pacer.asked?.size,
                       self.pacer.satisfied(window.request) else { return }
                 window.setStream(size, adapt: true)
+                self.tell(size)
             }
         }
+    }
+
+    // Once the size rests: the menu is not made anew for every step of a drag.
+    private func tell(_ size: StreamSize) {
+        guard told != size, window?.inLiveResize == false else { return }
+        told = size
+        if state == .showing { onState?(state) }
     }
 
     // A hidden window pauses the other computer's encoder (FrameLedger).
@@ -303,7 +320,7 @@ final class ViewSession {
             switch object["type"] as? String {
             case "welcome":
                 let profile = try ViewerProfile(welcome: object)
-                stream.async { self.sendsSound = profile.sound }
+                stream.async { (self.sendsSound, self.limit) = (profile.sound, profile.limit) }
                 DispatchQueue.main.async { self.agreed(profile) }
             case "streamConfig":
                 let config = try StreamConfig(object)
@@ -332,6 +349,8 @@ final class ViewSession {
 
     private func agreed(_ profile: ViewerProfile) {
         pacer.negotiated = profile.displayConfig
+        pacer.keep(within: profile.limit)
+        window?.limit = profile.limit
         window?.capsLockNegotiated = profile.input.contains("capsLock")
         window?.setMotionNegotiated(profile.input.contains("motion"))
     }
@@ -340,6 +359,7 @@ final class ViewSession {
         let next = pacer.answered(config.size)
         if let next { transport.sendObject(next.message) }
         window?.setStream(config.size, adapt: next == nil)
+        if next == nil { tell(config.size) }
     }
 
     private func screenTurned(on: Bool) {
@@ -390,7 +410,7 @@ final class ViewSession {
     private func log(_ numbers: ViewStats.Numbers?) {
         guard let numbers, let config else { return }
         let heard = sendsSound ? "\(sound.takeUnderruns()) sound underruns" : "without sound"
-        SenderLog.info("View of \(name): \(numbers.words), \(config.codec.rawValue) \(config.size) decoded in "
+        SenderLog.info("View of \(name): \(numbers.words), \(config.codec.rawValue) \(config.size.words(limit)) decoded in "
                        + "\(decoder.software ? "software" : "hardware"), \(transport.medium), \(heard)")
     }
 

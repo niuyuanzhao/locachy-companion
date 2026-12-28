@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The picture itself: one stream pixel on one screen pixel, top left, on black.
+// Only a view larger than the other computer encodes gets it enlarged (StreamSize.shown).
 import AppKit
 import CoreVideo
 import Metal
@@ -40,13 +41,17 @@ final class ViewerSurface {
     vertex float4 cover(uint corner [[vertex_id]]) {
         return float4(corner == 1 ? 3 : -1, corner == 2 ? -3 : 1, 0, 1);
     }
-    // Luma is read, never sampled. Chroma at 4:4:4 lands on its own sample's
+    // Luma is read, not sampled, unless the picture is enlarged (reduced: its
+    // pixels in one of the screen's). Chroma at 4:4:4 lands on its own sample's
     // centre, so it is read unchanged too; at 4:2:0 it lies between two pixels,
     // as the sender averaged it.
     fragment float4 colour_of(float4 at [[position]], constant Colour &colour [[buffer(0)]],
+                            constant float2 &reduced [[buffer(1)]],
                             texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]]) {
         constexpr sampler between(coord::pixel, address::clamp_to_edge, filter::linear);
-        float3 ycc = float3(luma.read(uint2(at.xy)).r, chroma.sample(between, at.xy * colour.chromaScale).rg);
+        float2 from = at.xy * reduced;
+        float y = reduced.x == 1 && reduced.y == 1 ? luma.read(uint2(at.xy)).r : luma.sample(between, from).r;
+        float3 ycc = float3(y, chroma.sample(between, from * colour.chromaScale).rg);
         return float4(saturate(colour.matrix * (ycc - colour.offset)), 1);
     }
     """
@@ -61,6 +66,7 @@ final class ViewerSurface {
     private var waiting: Picture?
     private var last: Picture? // For drawing again when the window has changed.
     private var drawableSize = CGSize.zero
+    private var limit: StreamLimit?
     private var refresh: TimeInterval = 1 / 60
     private var visible = false
     private var glass = GlassQueue()
@@ -99,15 +105,15 @@ final class ViewerSurface {
 
     // The view's size in pixels and the time between two refreshes of its
     // screen. Main thread; draws the last picture again.
-    func resize(_ size: CGSize, scale: CGFloat, refresh: TimeInterval) {
+    func resize(_ size: CGSize, limit: StreamLimit?, scale: CGFloat, refresh: TimeInterval) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.contentsScale = scale
         CATransaction.commit()
         lock.lock()
-        let changed = drawableSize != size
+        let changed = drawableSize != size || limit != self.limit
         if changed || refresh != self.refresh { glass = GlassQueue() } // Another way to the glass, maybe.
-        (drawableSize, self.refresh) = (size, refresh)
+        (drawableSize, self.limit, self.refresh) = (size, limit, refresh)
         lock.unlock()
         if changed { drawAgain() }
     }
@@ -165,10 +171,10 @@ final class ViewerSurface {
         lock.lock()
         let fresh = waiting
         if let fresh { (waiting, last) = (nil, fresh) }
-        let picture = last, behind = underWay > 0, turn = self.turn
+        let picture = last, limit = self.limit, behind = underWay > 0, turn = self.turn
         missed = ready && drawable == nil
         lock.unlock()
-        guard let drawable, let buffer = commands.makeCommandBuffer(), encode(picture, on: drawable.texture, buffer) else {
+        guard let drawable, let buffer = commands.makeCommandBuffer(), encode(picture, limit, on: drawable.texture, buffer) else {
             fresh?.report(.dropped)
             return
         }
@@ -201,7 +207,7 @@ final class ViewerSurface {
         if again { drawAgain() }
     }
 
-    private func encode(_ picture: Picture?, on target: MTLTexture, _ buffer: MTLCommandBuffer) -> Bool {
+    private func encode(_ picture: Picture?, _ limit: StreamLimit?, on target: MTLTexture, _ buffer: MTLCommandBuffer) -> Bool {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .clear
@@ -214,12 +220,17 @@ final class ViewerSurface {
         guard let luma = texture(picture.buffer, plane: 0, .r8Unorm), let chroma = texture(picture.buffer, plane: 1, .rg8Unorm),
               let lumaTexture = CVMetalTextureGetTexture(luma), let chromaTexture = CVMetalTextureGetTexture(chroma),
               let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
-        let width = min(picture.size.width, lumaTexture.width), height = min(picture.size.height, lumaTexture.height)
+        let shown = picture.size.shown(in: CGSize(width: target.width, height: target.height), limit: limit)
+        let across = Double(picture.size.width) / shown.width, down = Double(picture.size.height) / shown.height
+        let width = min(shown.width, Double(lumaTexture.width) / across), height = min(shown.height, Double(lumaTexture.height) / down)
         var colour = Self.colour(picture.buffer, chroma: chromaTexture, luma: lumaTexture)
+        var reduced = SIMD2(Float(across), Float(down))
         encoder.setRenderPipelineState(pipeline)
-        encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: Double(width), height: Double(height), znear: 0, zfar: 1))
-        encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: min(width, target.width), height: min(height, target.height)))
+        encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: width, height: height, znear: 0, zfar: 1))
+        encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: min(Int(width.rounded()), target.width),
+                                               height: min(Int(height.rounded()), target.height)))
         encoder.setFragmentBytes(&colour, length: MemoryLayout<ColourMatrix>.stride, index: 0)
+        encoder.setFragmentBytes(&reduced, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
         encoder.setFragmentTexture(lumaTexture, index: 0)
         encoder.setFragmentTexture(chromaTexture, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

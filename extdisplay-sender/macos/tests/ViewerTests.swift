@@ -23,6 +23,7 @@ enum ViewerTests {
 
     static func main() {
         sizeTests()
+        limitTests()
         pacingTests()
         messageTests()
         accessUnitTests()
@@ -61,6 +62,61 @@ enum ViewerTests {
         }
     }
 
+    // What the other computer's GPU encodes at most, and what becomes of a window and a full screen with more pixels.
+    static func limitTests() {
+        let limit = StreamLimit(width: 4096, height: 2304)
+        check(request(4096, 2304).within(limit) == request(4096, 2304) && request(1000, 2304).within(limit) == request(1000, 2304)
+              && request(8000, 4000).within(nil) == request(8000, 4000), "a size up to the limit is asked for as it is")
+        let full = request(6016, 3384).within(limit)
+        check(full.size == StreamSize(fitting: 4096, 2304) && abs(full.scale - 2 * 4096 / 6016.0) < 1e-9 && full.rate == 120,
+              "a larger screen asks for the limit in its proportions, with the scale that keeps the size of things")
+        let tall = request(2000, 4000).within(limit)
+        check(tall.size == StreamSize(fitting: 1152, 2304) && abs(tall.scale - 1.152) < 1e-9, "the side that is too long decides")
+        check(full.within(limit) == full, "a request within the limit stays the same")
+        check(request(8192, 4608).within(StreamLimit(width: 64, height: 64)).scale == Wire.scales.lowerBound, "the scale stays in the range of hello")
+
+        let screen = CGSize(width: 6016, height: 3384), most = StreamSize(fitting: 4096, 2304)
+        check(most.shown(in: screen, limit: limit) == screen, "the largest picture fills a larger screen of its proportions")
+        check(StreamSize(fitting: 4096, 2222).shown(in: CGSize(width: 6016, height: 3266), limit: limit) == CGSize(width: 6016, height: 3266),
+              "without a line that even sides leave open")
+        check(StreamSize(fitting: 2048, 1536).shown(in: screen, limit: limit) == CGSize(width: 4512, height: 3384),
+              "other proportions keep theirs, with black beside them")
+        check(most.shown(in: screen, limit: nil) == CGSize(width: 4096, height: 2304)
+              && StreamSize(fitting: 1280, 800).shown(in: CGSize(width: 3024, height: 1890), limit: limit) == CGSize(width: 1280, height: 800)
+              && StreamSize(fitting: 1920, 1080).shown(in: CGSize(width: 1280, height: 720), limit: limit) == CGSize(width: 1920, height: 1080),
+              "anywhere else one pixel is one pixel")
+        check(WirePointer.normalized(CGPoint(x: 3008, y: 846), in: most.shown(in: screen, limit: limit), clamped: false) == CGPoint(x: 0.5, y: 0.25),
+              "and the pointer is where the enlarged picture shows it")
+
+        check((try? StreamSize(typed: "4096", "2304", within: limit, of: "Den")) == most, "a typed size may reach the limit")
+        do {
+            _ = try StreamSize(typed: "4098", "2304", within: limit, of: "Den")
+            check(false, "and not pass it")
+        } catch { check(String(describing: error).contains("Den's GPU encodes, which is 4096 x 2304 at most"), "a larger one is refused with whose limit it is") }
+        check(most.words(limit) == "4096 x 2304, the most its GPU encodes" && StreamSize(fitting: 1000, 2304).words(limit).hasSuffix("encodes")
+              && StreamSize(fitting: 4094, 2302).words(limit) == "4094 x 2302" && most.words(nil) == "4096 x 2304",
+              "the menu says why a picture is no larger, and only then")
+
+        // hello came before the limit was known; the other computer has reduced it by the same rule.
+        var pacer = RequestPacer()
+        func welcome(after hello: DisplayRequest) {
+            pacer = RequestPacer()
+            pacer.hello(hello)
+            pacer.negotiated = true
+            pacer.keep(within: limit)
+        }
+        welcome(after: request(6016, 3384))
+        check(pacer.want(full) == nil && pacer.answered(most) == nil && pacer.satisfied(full) && pacer.want(full) == nil,
+              "a full screen that asked for too much asks nothing more")
+        welcome(after: request(6016, 3268))
+        let window = request(4096, 2224) // Brought down to the limit, at the scale of its screen.
+        check(pacer.want(window) == nil && pacer.answered(window.size) == window && pacer.answered(window.size) == nil && pacer.want(window) == nil,
+              "a window that was too large asks once more, for its new size")
+        welcome(after: request(1280))
+        check(pacer.want(request(1280)) == nil && pacer.answered(request(1280).size) == nil && pacer.satisfied(request(1280)),
+              "one that was not asks nothing more")
+    }
+
     static func request(_ width: Int, _ height: Int = 800, scale: Double = 2, rate: Int = 120) -> DisplayRequest {
         DisplayRequest(size: StreamSize(fitting: width, height), scale: scale, rate: rate)
     }
@@ -91,7 +147,7 @@ enum ViewerTests {
         // The sender's limit: the window takes the granted size, which asks nothing new.
         _ = pacer.want(request(8000, 4000))
         check(pacer.answered(StreamSize(fitting: 4096, 2048)) == nil && pacer.want(request(4096, 2048)) == nil,
-              "a smaller size than asked is taken without asking again")
+              "a smaller size than asked, from one that names no limit, is taken without asking again")
 
         var old = RequestPacer()
         old.hello(request(1000))
@@ -137,6 +193,15 @@ enum ViewerTests {
             let heard = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities,
                                                     "audio": "pcm-s16le-48000-2"])
             check(heard.sound && !older.sound, "and there is sound only if the other computer says so")
+            func welcome(_ sides: [String: Any]) throws -> ViewerProfile {
+                try ViewerProfile(welcome: sides.merging(["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities]) { $1 })
+            }
+            check(try welcome(["maxEncodeWide": 4096, "maxEncodeHigh": 2304]).limit == StreamLimit(width: 4096, height: 2304) && older.limit == nil,
+                  "welcome names the largest picture its GPU encodes; an older one does not")
+            for sides in [["maxEncodeWide": 4096], ["maxEncodeWide": 4096, "maxEncodeHigh": 0], ["maxEncodeWide": "4096", "maxEncodeHigh": 2304],
+                          ["maxEncodeWide": 8194, "maxEncodeHigh": 2304]] as [[String: Any]] {
+                check(throwing { _ = try welcome(sides) }, "refuses the limit \(sides.sorted { $0.key < $1.key }.map { "\($0.value)" })")
+            }
         } catch { check(false, "welcome: \(error)") }
         check(throwing { _ = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": ["key"]]) },
               "refuses a welcome without the required input")
@@ -549,7 +614,7 @@ enum ViewerTests {
     static func pointerTests() {
         check((0...7).map(WirePointer.button) == [272, 273, 274, 275, 276, 277, 278, 279] && WirePointer.button(8) == nil,
               "the first eight buttons are BTN_LEFT to BTN_TASK")
-        let size = StreamSize(fitting: 1920, 1080)
+        let size = CGSize(width: 1920, height: 1080)
         check(WirePointer.normalized(CGPoint(x: 960, y: 270), in: size, clamped: false) == CGPoint(x: 0.5, y: 0.25), "positions are 0 to 1")
         check(WirePointer.normalized(CGPoint(x: 1920, y: 10), in: size, clamped: false) == nil
               && WirePointer.normalized(CGPoint(x: -1, y: 10), in: size, clamped: false) == nil, "beside the picture the pointer is the Mac's")

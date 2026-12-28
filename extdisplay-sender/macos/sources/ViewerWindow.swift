@@ -181,7 +181,17 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     var request: DisplayRequest {
         let pixels = picture.pixelSize
         return DisplayRequest(size: StreamSize(fitting: Int(pixels.width), Int(pixels.height)),
-                              scale: backingScaleFactor, rate: screen?.maximumFramesPerSecond ?? 60)
+                              scale: backingScaleFactor, rate: screen?.maximumFramesPerSecond ?? 60).within(limit)
+    }
+
+    // The most the other computer encodes. Outside full screen the window grows no larger.
+    var limit: StreamLimit? {
+        get { picture.limit }
+        set {
+            guard newValue != picture.limit else { return }
+            picture.limit = newValue
+            geometryChanged()
+        }
     }
 
     // The size of the stream from now on. The window takes it unless the
@@ -209,6 +219,28 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         setFrame(frame, display: true)
     }
 
+    // The other computer's limit came, or changed, or the window is on a screen
+    // with more pixels now.
+    private var isTooLarge: Bool {
+        let pixels = picture.pixelSize
+        return !inFullScreen && !inLiveResize && limit?.holds(Int(pixels.width), Int(pixels.height)) == false
+    }
+
+    // AppKit ignores contentMaxSize in a window with Auto Layout (NSWindow.h),
+    // so the limit is kept where a size comes from: the person's dragging,
+    // the zoom button, and for everything else geometryChanged.
+    private func withinLimit(_ frame: NSSize) -> NSSize {
+        guard let limit, !inFullScreen else { return frame }
+        let content = NSRect(x: 0, y: 0, width: Double(limit.width) / backingScaleFactor, height: Double(limit.height) / backingScaleFactor)
+        let most = frameRect(forContentRect: content).size
+        return NSSize(width: min(frame.width, most.width), height: min(frame.height, most.height))
+    }
+    func windowWillResize(_ sender: NSWindow, to frameSize: NSSize) -> NSSize { withinLimit(frameSize) }
+    func windowWillUseStandardFrame(_ window: NSWindow, defaultFrame: NSRect) -> NSRect {
+        let size = withinLimit(defaultFrame.size)
+        return NSRect(x: defaultFrame.minX, y: defaultFrame.maxY - size.height, width: size.width, height: size.height)
+    }
+
     // AppKit would shrink a window taller than the screen, and with it the
     // picture. Only the title bar has to stay in reach.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -229,7 +261,8 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         row.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
         let alert = NSAlert()
         alert.messageText = "Size of \(name)'s screen"
-        alert.informativeText = "One pixel there is one pixel here. Any even width and height will do."
+        alert.informativeText = "One pixel there is one pixel here. Any even width and height will do"
+            + (limit.map { ", up to \($0): \(name)'s GPU encodes no more." } ?? ".")
         alert.addButton(withTitle: "Use")
         alert.addButton(withTitle: "Cancel")
         alert.accessoryView = row
@@ -237,7 +270,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         alert.beginSheetModal(for: self) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }
             do {
-                self.setPixels(try StreamSize(typed: width.stringValue, height.stringValue))
+                self.setPixels(try StreamSize(typed: width.stringValue, height.stringValue, within: self.limit, of: self.name))
             } catch {
                 let refusal = NSAlert()
                 refusal.messageText = String(describing: error)
@@ -276,8 +309,16 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     private var takesInput: Bool { picture.takesInput && isKeyWindow && attachedSheet == nil }
 
     private func geometryChanged() {
-        surface.resize(picture.pixelSize, scale: backingScaleFactor, refresh: screen?.minimumRefreshInterval ?? 1 / 60)
-        onGeometry?()
+        surface.resize(picture.pixelSize, limit: limit, scale: backingScaleFactor, refresh: screen?.minimumRefreshInterval ?? 1 / 60)
+        guard isTooLarge else {
+            onGeometry?()
+            return
+        }
+        // Asked for only in the size the window keeps. Not inside AppKit's own resizing.
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isTooLarge else { return }
+            self.setPixels(self.request.size)
+        }
     }
 
     private func setAsleep(_ on: Bool) { asleep = on; visibilityChanged() }
@@ -294,7 +335,10 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     // housing the part below it, so that no pixel of the stream is behind the
     // camera. What the view really gets is what is asked for.
     func windowWillEnterFullScreen(_ notification: Notification) { inFullScreen = true }
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) { inFullScreen = false }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) {
+        inFullScreen = false
+        geometryChanged()
+    }
     func windowDidEnterFullScreen(_ notification: Notification) {
         UserDefaults.standard.set(true, forKey: fullScreenKey)
         geometryChanged()
@@ -349,6 +393,7 @@ private final class PictureView: NSView {
     var onInput: (([String: Any]) -> Void)?
     var onCapture: ((Bool) -> Void)?
     var streamSize: StreamSize? { didSet { window?.invalidateCursorRects(for: self) } }
+    var limit: StreamLimit? { didSet { window?.invalidateCursorRects(for: self) } }
     var takesInput = false {
         didSet {
             guard takesInput != oldValue else { return }
@@ -411,20 +456,22 @@ private final class PictureView: NSView {
         if takesInput { addCursorRect(shown, cursor: Self.noCursor) }
     }
 
+    // The picture on the screen, in pixels, as ViewerSurface draws it.
+    private var shownPixels: CGSize { streamSize?.shown(in: pixelSize, limit: limit) ?? .zero }
+
     // The part of the picture that is in the view, in points.
     private var shown: NSRect {
-        guard let streamSize else { return .zero }
-        let size = convertFromBacking(NSSize(width: streamSize.width, height: streamSize.height))
+        let size = convertFromBacking(shownPixels)
         return NSRect(x: 0, y: bounds.height - size.height, width: size.width, height: size.height).intersection(bounds)
     }
 
     // Nil outside the picture, except while a button that went down in it is held.
     private func track(_ event: NSEvent) -> CGPoint? {
-        guard takesInput, let streamSize else { return nil }
+        guard takesInput, streamSize != nil else { return nil }
         if captured { return position }
         let point = convert(event.locationInWindow, from: nil)
         let pixel = convertToBacking(NSPoint(x: point.x, y: bounds.height - point.y))
-        guard let found = WirePointer.normalized(pixel, in: streamSize, clamped: !buttons.isEmpty) else { return nil }
+        guard let found = WirePointer.normalized(pixel, in: shownPixels, clamped: !buttons.isEmpty) else { return nil }
         position = found
         return found
     }
@@ -432,8 +479,9 @@ private final class PictureView: NSView {
     private func moved(_ event: NSEvent) {
         guard let point = track(event) else { return }
         if captured {
-            let delta = WirePointer.motion(event)
-            if delta != .zero { onMove?(.motion(delta)) }
+            // In the stream's pixels. Enlarged, one is more than one of the screen's.
+            let delta = WirePointer.motion(event), reduced = Double(streamSize?.width ?? 0) / shownPixels.width
+            if delta != .zero { onMove?(.motion(CGPoint(x: delta.x * reduced, y: delta.y * reduced))) }
         } else {
             onMove?(.pointer(point))
         }
