@@ -82,12 +82,31 @@ enum ViewerTests {
         check(StreamSize(fitting: Int(fullPx.width), Int(fullPx.height)) == StreamSize(fitting: 3840, 2160),
               "full screen on 4K@3008x1692 requests exact 3840x2160")
         // On a scaled 4K display, both windowed and full-screen drawables target exact 2x
-        // WindowServer backing pixels with 47/30 Metal Lanczos-3 upsampling while the
-        // remote machine encodes only physical panel pixels.
+        // WindowServer backing pixels with 47/30 grid-aligned Metal Lanczos-3 upsampling
+        // while the remote machine encodes only physical panel pixels.
         check(s4k.drawablePixels(for: CGSize(width: 3008, height: 1634)) == CGSize(width: 6016, height: 3268)
               && s4k.drawablePixels(for: CGSize(width: 3008, height: 1692)) == CGSize(width: 6016, height: 3384)
-              && abs(s4k.drawableUpscale - 47.0 / 30.0) < 1e-9,
+              && abs(s4k.drawableUpscale.width - 47.0 / 30.0) < 1e-9
+              && abs(s4k.drawableUpscale.height - 47.0 / 30.0) < 1e-9,
               "scaled 4K targets exact 2x WindowServer backing with 47/30 Metal upscale while streaming physical pixels")
+
+        // Global backing origin & physical-grid phase alignment for arbitrary window positions.
+        let dellFrame = CGRect(x: -3008, y: 0, width: 3008, height: 1692)
+        let winRect = CGRect(x: -2256, y: 718, width: 1512, height: 921)
+        let origin = s4k.globalBackingOrigin(contentScreenRect: winRect, screenFrame: dellFrame)
+        check(origin == CGPoint(x: 1504, y: 106),
+              "globalBackingOrigin computes exact top-down WindowServer backing offset on negative-X external displays")
+        let phase = s4k.physicalPhaseOffset(forBackingOrigin: origin)
+        check(abs(phase.x) < 1e-9 && abs(phase.y - (106.0 * 30.0 / 47.0 - 68.0)) < 1e-9,
+              "physicalPhaseOffset locks stream pixels onto the exact global 3840x2160 physical grid")
+        let globalBackingY = 78.5 * 47.0 / 30.0
+        let localAtY = globalBackingY - Double(origin.y)
+        let sampledFromY = localAtY * (30.0 / 47.0) + Double(phase.y)
+        check(abs(sampledFromY - 10.5) < 1e-9,
+              "phase-aligned shader coordinates hit exact integer stream pixel centers on physical panel centers")
+        check(s4k.physicalPhaseOffset(forBackingOrigin: .zero) == .zero
+              && ScreenScale.unscaled(2).physicalPhaseOffset(forBackingOrigin: CGPoint(x: 123, y: 456)) == .zero,
+              "full screen at (0,0) and uncapped displays have zero phase offset")
 
         // Same 4K panel in explicit 1x low-res 1920x1080 never upscales past backingScale = 1.
         let s1x = ScreenScale.resolve(framePoints: CGSize(width: 1920, height: 1080), backingScale: 1, modes: modes4k)

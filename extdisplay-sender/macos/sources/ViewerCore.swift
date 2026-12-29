@@ -2,6 +2,7 @@
 // The parts of a view (another computer's picture in a window here) that need
 // no window, GPU or connection: sizes and their pacing, the messages, access
 // units, acknowledgements, the way to the glass, numbers and colour.
+import CoreGraphics
 import Foundation
 import simd
 
@@ -49,13 +50,15 @@ struct DisplayModeSample: Equatable {
 // to render and encode pixels that macOS immediately discards.
 struct ScreenScale: Equatable {
     let factor: Double
+    let factorX: Double
+    let factorY: Double
     let backingScale: Double
     let panelPixels: PixelSize?
     var capped: Bool { factor < backingScale - 1e-4 }
 
     static func unscaled(_ backingScale: Double) -> ScreenScale {
         let safe = backingScale.isFinite && backingScale > 0 ? backingScale : 1
-        return ScreenScale(factor: safe, backingScale: safe, panelPixels: nil)
+        return ScreenScale(factor: safe, factorX: safe, factorY: safe, backingScale: safe, panelPixels: nil)
     }
 
     // Native panel dimensions from unambiguous kDisplayModeNativeFlag modes.
@@ -71,7 +74,7 @@ struct ScreenScale: Equatable {
     static func resolve(framePoints: CGSize, backingScale: Double, modes: [DisplayModeSample], rotationDegrees: Double = 0) -> ScreenScale {
         let backing = backingScale.isFinite && backingScale > 0 ? backingScale : 1
         guard framePoints.width > 0, framePoints.height > 0, var panel = nativePanel(from: modes) else {
-            return ScreenScale(factor: backing, backingScale: backing, panelPixels: nil)
+            return ScreenScale(factor: backing, factorX: backing, factorY: backing, backingScale: backing, panelPixels: nil)
         }
         // Only swap when the display is rotated 90/270 degrees AND the native mode
         // dimensions have not already been rotated by CoreGraphics to match framePoints.
@@ -79,18 +82,20 @@ struct ScreenScale: Equatable {
         if rotated && (panel.width > panel.height) != (framePoints.width > framePoints.height) {
             panel = PixelSize(width: panel.height, height: panel.width)
         }
-        let physical = min(Double(panel.width) / Double(framePoints.width),
-                           Double(panel.height) / Double(framePoints.height))
-        guard physical.isFinite, physical > 0 else {
-            return ScreenScale(factor: backing, backingScale: backing, panelPixels: panel)
+        let physX = Double(panel.width) / Double(framePoints.width)
+        let physY = Double(panel.height) / Double(framePoints.height)
+        guard physX.isFinite, physX > 0, physY.isFinite, physY > 0 else {
+            return ScreenScale(factor: backing, factorX: backing, factorY: backing, backingScale: backing, panelPixels: panel)
         }
-        let effective = min(backing, physical)
-        let snapped = abs(effective - backing) < 1e-4 ? backing : effective
-        return ScreenScale(factor: snapped, backingScale: backing, panelPixels: panel)
+        let effX = min(backing, physX), effY = min(backing, physY)
+        let snapX = abs(effX - backing) < 1e-4 ? backing : effX
+        let snapY = abs(effY - backing) < 1e-4 ? backing : effY
+        let effective = min(snapX, snapY)
+        return ScreenScale(factor: effective, factorX: snapX, factorY: snapY, backingScale: backing, panelPixels: panel)
     }
 
     func pixels(for points: CGSize) -> CGSize {
-        CGSize(width: (points.width * factor).rounded(), height: (points.height * factor).rounded())
+        CGSize(width: (points.width * factorX).rounded(), height: (points.height * factorY).rounded())
     }
 
     // WindowServer backing pixels for a view on this display.
@@ -98,49 +103,66 @@ struct ScreenScale: Equatable {
         CGSize(width: (points.width * backingScale).rounded(), height: (points.height * backingScale).rounded())
     }
 
-    // Metal drawable dimensions and stream-to-drawable upscale factor.
+    // Metal drawable dimensions and per-axis stream-to-drawable upscale factors.
     // On a scaled display (e.g. a 3840x2160 panel at 3008x1692 with 6016x3384 2x
     // WindowServer backing), macOS composites even full-screen layers through the
     // scaled desktop buffer. Targeting exact WindowServer backing pixels in Metal
-    // and upscaling the physical-resolution stream with Lanczos-3 eliminates
-    // WindowServer's blurry bilinear resample while keeping the remote GPU at
-    // physical panel pixels. On uncapped displays, backing == physical (1:1).
+    // and upscaling the physical-resolution stream locked to the global physical
+    // LCD grid eliminates both WindowServer's bilinear resample and subpixel phase
+    // smear while keeping the remote GPU at physical panel pixels.
     func drawablePixels(for points: CGSize) -> CGSize {
         capped ? backingPixels(for: points) : pixels(for: points)
     }
 
-    var drawableUpscale: Double {
-        capped ? backingScale / factor : 1.0
+    var drawableUpscale: CGSize {
+        capped ? CGSize(width: backingScale / factorX, height: backingScale / factorY) : CGSize(width: 1, height: 1)
+    }
+
+    // View top-left in global WindowServer backing pixels of `screenFrame`,
+    // with Y increasing downward to match Metal's [[position]] coordinates.
+    func globalBackingOrigin(contentScreenRect: CGRect, screenFrame: CGRect) -> CGPoint {
+        CGPoint(x: ((contentScreenRect.minX - screenFrame.minX) * backingScale).rounded(),
+                y: ((screenFrame.maxY - contentScreenRect.maxY) * backingScale).rounded())
+    }
+
+    // Subpixel phase offset in physical-panel pixels (in [-0.5, +0.5)) so stream
+    // pixel s lands on exact global physical pixel round(origin * ratio) + s
+    // after macOS's DCP downscales the global backing buffer to the panel.
+    func physicalPhaseOffset(forBackingOrigin origin: CGPoint) -> CGPoint {
+        guard capped else { return .zero }
+        let rx = factorX / backingScale, ry = factorY / backingScale
+        let gx = Double(origin.x) * rx, gy = Double(origin.y) * ry
+        return CGPoint(x: gx - floor(gx + 0.5), y: gy - floor(gy + 0.5))
     }
 
     func pixelPoint(for topLeftPoint: CGPoint) -> CGPoint {
-        CGPoint(x: topLeftPoint.x * factor, y: topLeftPoint.y * factor)
+        CGPoint(x: topLeftPoint.x * factorX, y: topLeftPoint.y * factorY)
     }
 
     func points(for pixels: CGSize) -> CGSize {
-        CGSize(width: pixels.width / factor, height: pixels.height / factor)
+        CGSize(width: pixels.width / factorX, height: pixels.height / factorY)
     }
 
     // Choose a point dimension for an even target pixel count that survives
     // AppKit integer-point window sizing without wobbling on round-trip.
     func contentPoints(for size: StreamSize) -> CGSize {
-        func axis(_ target: Int) -> Double {
-            let exact = Double(target) / factor
+        func axis(_ target: Int, _ scale: Double) -> Double {
+            let exact = Double(target) / scale
             let lo = floor(exact), hi = ceil(exact)
             if lo == hi { return exact }
-            let fit: (Double) -> Int = { max(Wire.sides.lowerBound, min(Int(($0 * factor).rounded()), Wire.sides.upperBound)) & ~1 }
+            let fit: (Double) -> Int = { max(Wire.sides.lowerBound, min(Int(($0 * scale).rounded()), Wire.sides.upperBound)) & ~1 }
             let loMatch = fit(lo) == target, hiMatch = fit(hi) == target
             if loMatch && hiMatch { return abs(lo - exact) <= abs(hi - exact) ? lo : hi }
             if hiMatch { return hi }
             if loMatch { return lo }
             return exact.rounded()
         }
-        return CGSize(width: axis(size.width), height: axis(size.height))
+        return CGSize(width: axis(size.width, factorX), height: axis(size.height, factorY))
     }
 
     // Maximum content size in points that never produces more pixels than `limit`.
     func maxContentPoints(for limit: StreamLimit) -> CGSize {
-        CGSize(width: floor(Double(limit.width) / factor), height: floor(Double(limit.height) / factor))
+        CGSize(width: floor(Double(limit.width) / factorX), height: floor(Double(limit.height) / factorY))
     }
 }
 

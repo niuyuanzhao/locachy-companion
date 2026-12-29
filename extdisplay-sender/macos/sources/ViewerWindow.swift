@@ -376,6 +376,13 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     private var takesInput: Bool { picture.takesInput && isKeyWindow && attachedSheet == nil }
 
+    private func currentPhaseOffset() -> CGPoint {
+        guard screenScale.capped, let target = effectiveScreen else { return .zero }
+        let contentScreen = convertToScreen(picture.convert(picture.bounds, to: nil))
+        let origin = screenScale.globalBackingOrigin(contentScreenRect: contentScreen, screenFrame: target.frame)
+        return screenScale.physicalPhaseOffset(forBackingOrigin: origin)
+    }
+
     private func geometryChanged() {
         refreshScreenScale()
         let direct = fullScreenActive
@@ -383,6 +390,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         surface.resize(screenScale.drawablePixels(for: picture.bounds.size),
                        physical: picture.pixelSize,
                        upscale: screenScale.drawableUpscale,
+                       phaseOffset: currentPhaseOffset(),
                        limit: limit,
                        scale: CGFloat(screenScale.backingScale),
                        fullScreen: direct,
@@ -433,8 +441,14 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         UserDefaults.standard.set(false, forKey: fullScreenKey)
         geometryChanged()
     }
-    func windowDidMove(_ notification: Notification) { keepFrame() }
-    func windowDidResize(_ notification: Notification) { keepFrame() }
+    func windowDidMove(_ notification: Notification) {
+        keepFrame()
+        if screenScale.capped { surface.setPhaseOffset(currentPhaseOffset()) }
+    }
+    func windowDidResize(_ notification: Notification) {
+        keepFrame()
+        if screenScale.capped { surface.setPhaseOffset(currentPhaseOffset()) }
+    }
     private func keepFrame() { if !inFullScreen { saveFrame(usingName: frameKey) } }
 
     func windowDidBecomeKey(_ notification: Notification) {
