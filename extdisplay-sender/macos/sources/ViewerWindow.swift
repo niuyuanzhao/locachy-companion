@@ -8,6 +8,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     // Main thread, all of them.
     var onGeometry: (() -> Void)?       // The pixels, the scale or the refresh rate may have changed.
     var onVisible: ((Bool) -> Void)?
+    var onFocus: ((Bool) -> Void)?
     var onMove: ((Movements.Movement) -> Void)?
     var onInput: (([String: Any]) -> Void)? // Everything else the person does.
     var onClosed: (() -> Void)?         // By the person.
@@ -26,6 +27,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     private var screenObservers: [(NotificationCenter, NSObjectProtocol)] = []
     private(set) var appeared = false
     private var asleep = false
+    private var lastTakesInput = false
     private var inFullScreen = false // From the start of the change to it until the end of the change back.
     private var fullScreenActive = false // True only while fully inside native full screen (Direct-to-Display eligible).
     private var fullScreenKey: String { frameKey + " full screen" }
@@ -128,6 +130,8 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
             self?.cachedScaleKey = nil
             self?.geometryChanged()
         }
+        on(.default, NSApplication.didBecomeActiveNotification) { [weak self] in self?.focusChanged() }
+        on(.default, NSApplication.didResignActiveNotification) { [weak self] in self?.focusChanged() }
         let workspace = NSWorkspace.shared.notificationCenter
         on(workspace, NSWorkspace.screensDidSleepNotification) { [weak self] in self?.setAsleep(true) }
         on(workspace, NSWorkspace.screensDidWakeNotification) { [weak self] in self?.setAsleep(false) }
@@ -175,6 +179,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         }
         picture.takesInput = text == nil
         if text == nil { makeFirstResponder(picture) }
+        focusChanged()
     }
 
     var softwareDecoding = false { didSet { if softwareDecoding != oldValue { setTitle() } } }
@@ -374,7 +379,17 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     // MARK: - Window events
 
-    private var takesInput: Bool { picture.takesInput && isKeyWindow && attachedSheet == nil }
+    var takesInput: Bool {
+        keyMonitor != nil && picture.takesInput && isKeyWindow && NSApplication.shared.isActive
+            && !picture.sheetOpen && attachedSheet == nil
+    }
+
+    private func focusChanged() {
+        let on = takesInput
+        guard on != lastTakesInput else { return }
+        lastTakesInput = on
+        onFocus?(on)
+    }
 
     private func currentPhaseOffset() -> CGPoint {
         guard screenScale.capped, let target = effectiveScreen else { return .zero }
@@ -453,22 +468,27 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         picture.focused(true)
+        focusChanged()
         guard let menu = NSApplication.shared.mainMenu else { return }
         for item in [editMenu, viewMenu] where item.menu == nil { menu.addItem(item) }
     }
     func windowDidResignKey(_ notification: Notification) {
+        focusChanged()
         picture.focused(false)
         removeMenus()
     }
     private func removeMenus() { for item in [editMenu, viewMenu] { item.menu?.removeItem(item) } }
-    // A sheet takes the keyboard without the window losing its focus.
+    // A sheet takes the keyboard without the window losing its focus. The
+    // will-begin notification can arrive before AppKit sets attachedSheet.
     func windowWillBeginSheet(_ notification: Notification) {
+        picture.setSheetOpen(true)
+        focusChanged()
         picture.release()
         picture.releaseAll()
-        picture.setSheetOpen(true)
     }
     func windowDidEndSheet(_ notification: Notification) {
         picture.setSheetOpen(false)
+        focusChanged()
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -482,6 +502,8 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         guard let keyMonitor else { return } // Done already.
         NSEvent.removeMonitor(keyMonitor)
         self.keyMonitor = nil
+        focusChanged()
+        onFocus = nil
         picture.focused(false)
         removeMenus()
         if appeared { UserDefaults.standard.set(inFullScreen, forKey: fullScreenKey) } // For the next opening by a click.
@@ -521,7 +543,7 @@ private final class PictureView: NSView {
     private var position = CGPoint(x: 0.5, y: 0.5) // The last one sent, 0..1.
     private var pointerInside = false
     private var cursorHidden = false
-    private var sheetOpen = false
+    private(set) var sheetOpen = false
     // Caps Lock: the other end's state, and this Mac's light, which follows it while the window has the focus.
     private let capsLock = SystemCapsLockAuthority()
     private var remoteCapsLock: Bool?

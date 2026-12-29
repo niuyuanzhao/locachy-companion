@@ -37,7 +37,7 @@ final class ViewerSurface {
     private static let shader = """
     #include <metal_stdlib>
     using namespace metal;
-    struct Colour { float3x3 matrix; float3 offset; float2 chromaScale; };
+    struct Colour { float3x3 matrix; float3 offset; float2 chromaScale; float2 chromaOffset; };
     struct Scaling {
         float2 reduced;
         float2 phaseOffset;
@@ -124,7 +124,7 @@ final class ViewerSurface {
         float y = exact ? luma.read(uint2(at.xy)).r : lanczos3_luma(luma, from, scaling.maxLuma);
         float2 uv = exact && fullChroma ? chroma.read(uint2(at.xy)).rg
             : (!exact && fullChroma ? lanczos3_chroma(chroma, from, scaling.maxChroma)
-                : chroma.sample(between, from * colour.chromaScale).rg);
+                : chroma.sample(between, from * colour.chromaScale + colour.chromaOffset).rg);
         float3 ycc = float3(y, uv);
         return float4(saturate(colour.matrix * (ycc - colour.offset)), 1);
     }
@@ -370,7 +370,11 @@ final class ViewerSurface {
         return texture
     }
 
-    // VideoToolbox attaches what the stream's VUI says; without it: BT.709, limited range.
+    private static let warnDV420: Void = {
+        SenderLog.info("DV420 uses field-dependent chroma siting; using progressive Left siting instead")
+    }()
+
+    // Prefer the decoded buffer's metadata. Without a matrix attachment, use BT.709.
     private static func colour(_ buffer: CVPixelBuffer, chroma: MTLTexture, luma: MTLTexture) -> ColourMatrix {
         let named = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
         let standard: ColourMatrix.Standard
@@ -381,7 +385,10 @@ final class ViewerSurface {
         }
         let full = [kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange]
             .contains(CVPixelBufferGetPixelFormatType(buffer))
-        return ColourMatrix(standard, fullRange: full,
-                            chromaScale: SIMD2(chroma.width == luma.width ? 1 : 0.5, chroma.height == luma.height ? 1 : 0.5))
+        let scale = SIMD2<Float>(chroma.width == luma.width ? 1 : 0.5, chroma.height == luma.height ? 1 : 0.5)
+        let location = scale == SIMD2(1, 1) ? nil
+            : CVBufferCopyAttachment(buffer, kCVImageBufferChromaLocationTopFieldKey, nil) as? String
+        if location == String(kCVImageBufferChromaLocation_DV420) { _ = warnDV420 }
+        return ColourMatrix(standard, fullRange: full, chromaScale: scale, chromaLocation: location)
     }
 }

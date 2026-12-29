@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Pure tests for a view of another computer: sizes and their pacing, the
 // messages, access units, acknowledgements, the way to the glass, numbers,
-// sound, keys, scrolling and colour. No window, GPU, decoder, sound device or
-// connection is made, and no event is posted.
+// sound, keys, scrolling, gamepads and colour. No window, GPU, decoder, sound
+// device, controller or connection is opened, and no event is posted.
 import AppKit
 import CoreGraphics
+import CoreVideo
 import Foundation
 import simd
 
@@ -35,6 +36,8 @@ enum ViewerTests {
         keyTests()
         pointerTests()
         movementTests()
+        gamepadTests()
+        gamepadQueueTests()
         colourTests()
         if failures == 0 {
             print("PASS: all viewer tests")
@@ -279,7 +282,7 @@ enum ViewerTests {
             let caps = decoded["videoCaps"] as? [[String: Any]] ?? []
             check(caps.compactMap { $0["codec"] as? String } == ["hevc444", "h264"] && caps.allSatisfy { $0["maxFrameRate"] as? Int == 120 },
                   "hello offers exactly the codecs this Mac decodes")
-            check(Set(decoded["input"] as? [String] ?? []) == Set(Wire.capabilities + ["capsLock", "screenState", "motion"]),
+            check(Set(decoded["input"] as? [String] ?? []) == Set(Wire.capabilities + ["capsLock", "screenState", "motion", "gamepad"]),
                   "hello offers every input name of a view")
             check(decoded["audio"] as? [String] == ["pcm-s16le-48000-2"], "hello asks for the sound in the one format it plays")
             check(try Panel(hello: decoded).frameAck, "the hello is one a display would send")
@@ -292,10 +295,11 @@ enum ViewerTests {
 
         do {
             let profile = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "displayConfig": true,
-                                                      "input": Wire.capabilities + ["motion"]])
+                                                      "input": Wire.capabilities + ["motion", "gamepad"]])
             check(profile.displayConfig && profile.input.contains("motion") && !profile.input.contains("capsLock"),
                   "welcome tells what both ends have")
             let older = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities])
+            check(profile.input.contains("gamepad") && !older.input.contains("gamepad"), "gamepad is only negotiated in welcome")
             check(!older.displayConfig, "displayConfig is off without its field")
             let heard = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities,
                                                     "audio": "pcm-s16le-48000-2"])
@@ -796,6 +800,122 @@ enum ViewerTests {
 
     static func near(_ value: SIMD3<Float>, _ expected: SIMD3<Float>) -> Bool { simd_reduce_max(simd_abs(value - expected)) < 0.5 / 255 }
 
+    static func gamepadTests() {
+        let masks = [GamepadState.Button.south, .east, .west, .north, .leftShoulder, .rightShoulder,
+                     .select, .start, .home, .leftThumb, .rightThumb].map(\.mask)
+        check(GamepadState.maxControllers == 4 && GamepadState.Button.allCases.count == 11
+              && masks == (0..<11).map { UInt16(1) << $0 }, "gamepad uses the four slots and eleven evdev button bits")
+        check([-2, -1, 0, 1, 2].map { GamepadState.stick($0) } == [-32768, -32768, 0, 32767, 32767],
+              "stick clamping uses the entire signed evdev range")
+        check([-2, 0, 0.5, 1, 2].map(GamepadState.trigger) == [0, 0, 16384, 32767, 32767],
+              "triggers clamp and scale to an unsigned value from 0 to 32767")
+        check([Float.nan, .infinity, -.infinity].allSatisfy {
+            GamepadState.stick($0) == 0 && GamepadState.stick($0, invert: true) == 0 && GamepadState.trigger($0) == 0
+        }, "nonfinite stick and trigger samples are neutral")
+        let hats = [(false, false), (true, false), (false, true), (true, true)].map {
+            GamepadState.hat(negative: $0.0, positive: $0.1)
+        }
+        check(hats == [0, -1, 1, 0], "d-pad directions use signed hat axes and opposing directions cancel")
+
+        let state = GamepadState.snapshot(buttons: masks.reduce(0, |), left: (1, 1), right: (-1, -1),
+                                          triggers: (0.5, 1), hx: hats[1], hy: hats[2])
+        let maximum = "{\"buttons\":2047,\"hx\":-1,\"hy\":1,\"id\":3,\"lt\":16384,\"lx\":32767,\"ly\":-32768,\"rt\":32767,\"rx\":-32768,\"ry\":32767,\"type\":\"gamepadState\"}"
+        let neutral = "{\"buttons\":0,\"hx\":0,\"hy\":0,\"id\":0,\"lt\":0,\"lx\":0,\"ly\":0,\"rt\":0,\"rx\":0,\"ry\":0,\"type\":\"gamepadState\"}"
+        do {
+            check(try Wire.json(state.message(id: 3)) == Data(maximum.utf8),
+                  "gamepad state carries exactly the wire fields, with down positive on both sticks")
+            check(try Wire.json(GamepadState.neutral.message(id: 0)) == Data(neutral.utf8), "neutral gamepad releases every control")
+            for (connected, rumble, json) in [
+                (true, true, "{\"connected\":true,\"id\":2,\"rumble\":true,\"type\":\"gamepad\"}"),
+                (true, false, "{\"connected\":true,\"id\":2,\"rumble\":false,\"type\":\"gamepad\"}"),
+                (false, true, "{\"connected\":false,\"id\":2,\"type\":\"gamepad\"}")
+            ] {
+                check(try Wire.json(GamepadState.connectMessage(id: 2, connected: connected, rumble: rumble)) == Data(json.utf8),
+                      "gamepad announces rumble support only on connect (connected: \(connected), rumble: \(rumble))")
+            }
+            let object = try Wire.object(Data(#"{"type":"gamepadRumble","id":3,"strong":65535,"weak":32768,"duration":65535}"#.utf8))
+            let rumble = try GamepadRumble(object)
+            check(rumble?.id == 3 && rumble?.strong == 65535 && rumble?.weak == 32768 && rumble?.durationMs == 65535,
+                  "rumble parses both motors and the exact millisecond duration")
+            check(try GamepadRumble(["type": "gamepadRumble", "id": 0, "strong": 0, "weak": 0, "duration": 0])?.durationMs == 0,
+                  "rumble accepts zero duration and motor levels")
+            check(try GamepadRumble(["type": "pong"]) == nil, "rumble ignores other message types")
+            for field in ["id", "strong", "weak", "duration"] {
+                let invalidValues: [Any] = [-1, field == "id" ? 4 : 65536, true, "0", 1.25, Double.nan, Double.infinity, NSNull()]
+                for invalid in invalidValues {
+                    var bad = object
+                    bad[field] = invalid
+                    check(throwing { _ = try GamepadRumble(bad) }, "rumble refuses \(field) = \(invalid)")
+                }
+                var missing = object
+                missing[field] = nil
+                check(throwing { _ = try GamepadRumble(missing) }, "rumble requires \(field)")
+            }
+        } catch { check(false, "gamepad protocol: \(error)") }
+    }
+
+    static func gamepadQueueTests() {
+        var queue = GamepadQueue(), available = true
+        var reliable: [[String: Int]] = [], droppable: [[String: Int]] = []
+        var attempts = 0
+        let fields: ([String: Any]) -> [String: Int] = { $0.compactMapValues { $0 as? Int } }
+        func offer(_ object: [String: Any]) -> Bool {
+            attempts += 1
+            guard available else { return false }
+            droppable.append(fields(object))
+            return true
+        }
+        func send(_ object: [String: Any]) { reliable.append(fields(object)) }
+        func add(_ state: GamepadState, _ id: Int = 0) { queue.add(state, id: id, offer: offer, send: send) }
+
+        add(.neutral)
+        var state = GamepadState.neutral
+        state.lx = 20
+        add(state)
+        add(state)
+        check(attempts == 1 && droppable.map { $0["lx"] } == [20] && reliable.isEmpty && !queue.hasPending,
+              "neutral start and repeated sent state are silent; analog uses the droppable path")
+        available = false
+        for x: Int16 in [22, 23, 24] { state.lx = x; add(state) }
+        var other = GamepadState.neutral
+        other.rt = 100
+        add(other, 1)
+        check(queue.hasPending && droppable.count == 1 && reliable.isEmpty, "busy link retains the latest analog state per slot")
+        available = true
+        queue.drain(offer)
+        check(!queue.hasPending && droppable.suffix(2).map { $0["id"] } == [0, 1]
+              && droppable.dropLast().last?["lx"] == 24 && droppable.last?["rt"] == 100,
+              "drain sends one newest snapshot per waiting slot")
+
+        available = false
+        state.lx = 40; add(state)
+        other.rt = 110; add(other, 1)
+        state.buttons = GamepadState.Button.south.mask; add(state)
+        check(reliable.count == 2 && reliable.first?["buttons"] == 1 && reliable.first?["lx"] == 40
+              && reliable.last?["id"] == 1 && reliable.last?["rt"] == 110 && !queue.hasPending,
+              "button edge bypasses backpressure with current axes and flushes waiting slots")
+        state.buttons = 0; add(state)
+        state.hx = -1; add(state)
+        state.hy = 1; add(state)
+        check(reliable.count == 5 && reliable.dropFirst(2).first?["buttons"] == 0
+              && reliable.last?["hx"] == -1 && reliable.last?["hy"] == 1,
+              "button release and either hat axis go through the reliable path")
+
+        var newer = other
+        newer.rt = 150; add(newer, 1)
+        add(other, 1)
+        check(!queue.hasPending, "reverting to the last sent state discards stale pending input")
+        add(newer, 1)
+        queue.neutralize(1, send: send)
+        queue.neutralize(1, send: send)
+        check(reliable.count == 6 && reliable.last == fields(GamepadState.neutral.message(id: 1)) && !queue.hasPending,
+              "focus loss discards pending input and reliably neutralizes a held analog control once")
+        state.lx = 90; add(state)
+        queue.remove(0)
+        add(.neutral)
+        check(!queue.hasPending && reliable.count == 6, "disconnect clears queued and previously sent state for slot reuse")
+    }
+
     static func colourTests() {
         let half = SIMD2<Float>(0.5, 0.5)
         let limited = ColourMatrix(.bt709, fullRange: false, chromaScale: half)
@@ -810,7 +930,39 @@ enum ViewerTests {
         check(near(full.rgb(bytes(255, 128, 128)), SIMD3(1, 1, 1)) && near(full.rgb(bytes(100, 128, 128)), SIMD3(repeating: 100.0 / 255)),
               "full range grey is unchanged")
         check(near(full.rgb(bytes(76.245, 84.97, 255.5)), SIMD3(1, 0, 0)), "decodes BT.601 full range red")
-        check(MemoryLayout<ColourMatrix>.stride == 80 && MemoryLayout<ColourMatrix>.offset(of: \.offset) == 48
-              && MemoryLayout<ColourMatrix>.offset(of: \.chromaScale) == 64, "has the layout the shader reads")
+        check(MemoryLayout<ColourMatrix>.stride == 80 && MemoryLayout<ColourMatrix>.alignment == 16
+              && MemoryLayout<ColourMatrix>.offset(of: \.matrix) == 0 && MemoryLayout<ColourMatrix>.offset(of: \.offset) == 48
+              && MemoryLayout<ColourMatrix>.offset(of: \.chromaScale) == 64
+              && MemoryLayout<ColourMatrix>.offset(of: \.chromaOffset) == 72, "has the layout the shader reads")
+
+        let cases: [(CFString?, SIMD2<Float>)] = [
+            (kCVImageBufferChromaLocation_Left, SIMD2(0.25, 0)),
+            (kCVImageBufferChromaLocation_Center, .zero),
+            (kCVImageBufferChromaLocation_TopLeft, SIMD2(0.25, 0.25)),
+            (kCVImageBufferChromaLocation_Top, SIMD2(0, 0.25)),
+            (kCVImageBufferChromaLocation_BottomLeft, SIMD2(0.25, -0.25)),
+            (kCVImageBufferChromaLocation_Bottom, SIMD2(0, -0.25)),
+            (kCVImageBufferChromaLocation_DV420, SIMD2(0.25, 0)), // Progressive fallback.
+            (nil, SIMD2(0.25, 0))
+        ]
+        for (location, expected) in cases {
+            let name = location.map { $0 as String }
+            check(ColourMatrix.chromaOffset(for: half, location: name) == expected, "4:2:0 phase: \(name ?? "absent")")
+            check(ColourMatrix.chromaOffset(for: SIMD2(1, 1), location: name) == .zero, "4:4:4 has no siting offset")
+        }
+        func sample(_ from: SIMD2<Float>, _ location: CFString?) -> SIMD2<Float> {
+            let colour = ColourMatrix(.bt709, fullRange: false, chromaScale: half, chromaLocation: location.map { $0 as String })
+            return from * colour.chromaScale + colour.chromaOffset
+        }
+        for (luma, chroma) in [(Float(0.5), Float(0.5)), (1.5, 1.0), (2.5, 1.5)] {
+            check(sample(SIMD2(luma, 1), kCVImageBufferChromaLocation_Left) == SIMD2(chroma, 0.5),
+                  "Left aligns even luma columns and interpolates at odd columns")
+        }
+        check(sample(SIMD2(1, 1), kCVImageBufferChromaLocation_Center) == SIMD2(0.5, 0.5)
+              && sample(SIMD2(0.5, 0.5), kCVImageBufferChromaLocation_Center) == SIMD2(0.25, 0.25),
+              "Center aligns halfway between the luma centers on both axes")
+        check(sample(SIMD2(2.5, 0.5), kCVImageBufferChromaLocation_TopLeft) == SIMD2(1.5, 0.5),
+              "TopLeft aligns with the top-left luma center of each sample")
+        check(sample(SIMD2(0.5, 1), nil) == SIMD2(0.5, 0.5), "missing attachment uses Left, not Center")
     }
 }

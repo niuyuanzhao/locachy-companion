@@ -41,6 +41,7 @@ final class ViewSession {
     private var unavailable: ViewUnavailable?
     private var pacer = RequestPacer()
     private var movements = Movements()
+    private var gamepad: ViewerGamepad? // Main thread, only after welcome agrees.
     private var visible = false
     private var activity: (options: ProcessInfo.ActivityOptions, token: NSObjectProtocol)?
     private(set) var state = ViewState.connecting
@@ -152,6 +153,7 @@ final class ViewSession {
         stream.async { (self.surface, self.unseen) = (surface, unseen) }
         window.onGeometry = { [weak self] in self?.geometryChanged() }
         window.onVisible = { [weak self] in self?.visibilityChanged($0) }
+        window.onFocus = { [weak self] in self?.gamepad?.setActive($0) }
         // Both only while the picture is shown.
         window.onMove = { [weak self] in
             guard let self else { return }
@@ -160,7 +162,10 @@ final class ViewSession {
         window.onInput = { [weak self] in
             guard let self else { return }
             self.movements.flush(self.transport.sendObject)
+            let cancel = $0["type"] as? String == "cancel"
+            if !cancel { self.gamepad?.flush() }
             self.transport.sendObject($0)
+            if cancel { self.gamepad?.cancelledInput() }
         }
         window.onClosed = { [weak self] in
             guard let self else { return }
@@ -172,6 +177,7 @@ final class ViewSession {
     // Only an ended session gives its window away; the owner ends a live one first.
     private func handOver() -> ViewerWindow? {
         guard case .ended = state, let window else { return nil }
+        detachGamepad()
         self.window = nil
         return window
     }
@@ -207,6 +213,7 @@ final class ViewSession {
             window?.surface.drawAgain()
         case .locked:
             continues = false
+            // The lock overlay deactivates input; a streamed lock screen is a picture like any other.
             window?.setMessage("\(name) is locked.\nUnlock it there to see and use its screen here.")
             window?.appear(byPerson: false)
         case .ended(let reason): showEnd(reason)
@@ -333,6 +340,13 @@ final class ViewSession {
             case "capsLockState":
                 let on = try Wire.boolean(object, Wire.capsLockStateField)
                 DispatchQueue.main.async { self.window?.setCapsLock(on) }
+            case "gamepadRumble":
+                DispatchQueue.main.async {
+                    guard let gamepad = self.gamepad else { return } // Not negotiated or already ended.
+                    do {
+                        if let rumble = try GamepadRumble(object) { gamepad.apply(rumble) }
+                    } catch { self.conclude("\(self.name) sent an invalid message: \(error)") }
+                }
             case "unavailable":
                 let reason = (object["reason"] as? String).flatMap(ViewUnavailable.init(rawValue:))
                 DispatchQueue.main.async { self.unavailable = reason }
@@ -353,6 +367,19 @@ final class ViewSession {
         window?.limit = profile.limit
         window?.capsLockNegotiated = profile.input.contains("capsLock")
         window?.setMotionNegotiated(profile.input.contains("motion"))
+        if case .ended = state { return }
+        if let window, profile.input.contains("gamepad") {
+            guard gamepad == nil else { return }
+            let gamepad = ViewerGamepad(send: transport.sendObject, offer: transport.sendDroppable,
+                                        takesInput: { [weak window] in window?.takesInput == true })
+            self.gamepad = gamepad
+            gamepad.start()
+        } else { detachGamepad() }
+    }
+
+    private func detachGamepad() {
+        gamepad?.stop()
+        gamepad = nil
     }
 
     private func answered(_ config: StreamConfig) {
@@ -378,6 +405,7 @@ final class ViewSession {
         // The transport's reason, unless there is a better word for it.
         awaitsNext = !(conclusive || byPerson || authFailed)
         let text = ViewRefusal(endReason: reason)?.words(name) ?? (awaitsNext ? unavailable?.words(name) : nil) ?? reason
+        detachGamepad()
         window?.endInput()
         transport.stop(reason)
         // Before the window can go to the next session: frames still being decoded find no surface.

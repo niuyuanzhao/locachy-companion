@@ -3,6 +3,8 @@
 // no window, GPU or connection: sizes and their pacing, the messages, access
 // units, acknowledgements, the way to the glass, numbers and colour.
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import Foundation
 import simd
 
@@ -15,6 +17,27 @@ enum StreamCodec: String {
         case "h264": self = .h264
         case "hevc", "hevc420", "hevc444": self = .hevc
         default: return nil
+        }
+    }
+}
+
+enum HEVCChroma: UInt8 {
+    case monochrome = 0, yuv420, yuv422, yuv444
+
+    static func read(_ format: CMVideoFormatDescription) -> Self? {
+        let atoms = CMFormatDescriptionGetExtension(
+            format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any]
+        // ISO/IEC 14496-15 HEVCDecoderConfigurationRecord: byte 16 ends in chromaFormat.
+        guard let record = atoms?["hvcC"] as? Data, record.count >= 23, record.first == 1 else { return nil }
+        return Self(rawValue: record[record.startIndex + 16] & 3)
+    }
+
+    var label: String {
+        switch self {
+        case .monochrome: return "4:0:0"
+        case .yuv420: return "4:2:0"
+        case .yuv422: return "4:2:2"
+        case .yuv444: return "4:4:4"
         }
     }
 }
@@ -322,9 +345,118 @@ struct StreamConfig: Equatable {
     }
 }
 
+// Gamepad snapshots use Linux evdev directions: right and down are positive.
+struct GamepadState: Equatable {
+    static let maxControllers = 4
+    static let neutral = GamepadState(buttons: 0, lx: 0, ly: 0, rx: 0, ry: 0, lt: 0, rt: 0, hx: 0, hy: 0)
+
+    // The wire's bit order, independent of the markings on the controller.
+    enum Button: Int, CaseIterable {
+        case south, east, west, north, leftShoulder, rightShoulder, select, start, home, leftThumb, rightThumb
+        var mask: UInt16 { 1 << rawValue }
+    }
+
+    var buttons: UInt16
+    var lx, ly, rx, ry, lt, rt: Int16
+    var hx, hy: Int8
+
+    static func stick(_ value: Float, invert: Bool = false) -> Int16 {
+        guard value.isFinite else { return 0 }
+        let clamped = min(1, max(-1, invert ? -value : value))
+        return Int16((clamped * (clamped < 0 ? 32768 : 32767)).rounded())
+    }
+
+    static func trigger(_ value: Float) -> Int16 {
+        guard value.isFinite else { return 0 }
+        return Int16((min(1, max(0, value)) * 32767).rounded())
+    }
+
+    static func hat(negative: Bool, positive: Bool) -> Int8 {
+        (positive ? 1 : 0) - (negative ? 1 : 0)
+    }
+
+    // GameController axes increase up; quantize both sticks into the wire's axes.
+    static func snapshot(buttons: UInt16, left: (x: Float, y: Float), right: (x: Float, y: Float),
+                         triggers: (left: Float, right: Float), hx: Int8, hy: Int8) -> Self {
+        GamepadState(buttons: buttons,
+                     lx: stick(left.x), ly: stick(left.y, invert: true),
+                     rx: stick(right.x), ry: stick(right.y, invert: true),
+                     lt: trigger(triggers.left), rt: trigger(triggers.right), hx: hx, hy: hy)
+    }
+
+    func message(id: Int) -> [String: Any] {
+        ["type": "gamepadState", "id": id, "buttons": Int(buttons),
+         "lx": Int(lx), "ly": Int(ly), "rx": Int(rx), "ry": Int(ry),
+         "lt": Int(lt), "rt": Int(rt), "hx": Int(hx), "hy": Int(hy)]
+    }
+
+    static func connectMessage(id: Int, connected: Bool, rumble: Bool) -> [String: Any] {
+        var object: [String: Any] = ["type": "gamepad", "id": id, "connected": connected]
+        if connected { object["rumble"] = rumble }
+        return object
+    }
+}
+
+struct GamepadRumble: Equatable {
+    let id, strong, weak, durationMs: Int
+
+    init?(_ object: [String: Any]) throws {
+        guard object["type"] as? String == "gamepadRumble" else { return nil }
+        id = try Wire.integer(object, "id", 0...(GamepadState.maxControllers - 1))
+        let range = 0...Int(UInt16.max)
+        strong = try Wire.integer(object, "strong", range)
+        weak = try Wire.integer(object, "weak", range)
+        durationMs = try Wire.integer(object, "duration", range)
+    }
+}
+
+// Digital edges cannot be dropped. Analog-only backpressure retains the most
+// recent snapshot per slot, not a sequence of intermediate positions.
+struct GamepadQueue {
+    private var lastSent = [GamepadState?](repeating: nil, count: GamepadState.maxControllers)
+    private var waiting = [GamepadState?](repeating: nil, count: GamepadState.maxControllers)
+    var hasPending: Bool { waiting.contains { $0 != nil } }
+
+    mutating func add(_ state: GamepadState, id: Int, offer: ([String: Any]) -> Bool, send: ([String: Any]) -> Void) {
+        let previous = lastSent[id] ?? .neutral
+        waiting[id] = state == previous ? nil : state
+        if state.buttons != previous.buttons || state.hx != previous.hx || state.hy != previous.hy {
+            flush(send)
+        } else if waiting[id] != nil {
+            drain(offer)
+        }
+    }
+
+    mutating func drain(_ offer: ([String: Any]) -> Bool) {
+        for id in waiting.indices {
+            guard let state = waiting[id] else { continue }
+            guard offer(state.message(id: id)) else { return }
+            lastSent[id] = state
+            waiting[id] = nil
+        }
+    }
+
+    mutating func flush(_ send: ([String: Any]) -> Void) {
+        drain { send($0); return true }
+    }
+
+    // Discard any unsent motion on focus loss; even an analog-only release is reliable.
+    mutating func neutralize(_ id: Int, send: ([String: Any]) -> Void) {
+        waiting[id] = nil
+        guard let last = lastSent[id], last != .neutral else { return }
+        lastSent[id] = .neutral
+        send(GamepadState.neutral.message(id: id))
+    }
+
+    mutating func remove(_ id: Int) {
+        waiting[id] = nil
+        lastSent[id] = nil
+    }
+}
+
 // The messages both ends agree on before the first picture, and what they agreed.
 struct ViewerProfile: Equatable {
-    static let optionalInput = ["capsLock", "screenState", "motion"]
+    static let optionalInput = ["capsLock", "screenState", "motion", "gamepad"]
 
     let input: Set<String>
     let displayConfig: Bool
@@ -646,8 +778,9 @@ struct ColourMatrix: Equatable {
     var matrix: simd_float3x3
     var offset: SIMD3<Float>
     var chromaScale: SIMD2<Float> // Chroma samples per picture pixel.
+    var chromaOffset: SIMD2<Float> // Phase in Metal pixel coordinates.
 
-    init(_ standard: Standard, fullRange: Bool, chromaScale: SIMD2<Float>) {
+    init(_ standard: Standard, fullRange: Bool, chromaScale: SIMD2<Float>, chromaLocation: String? = nil) {
         let red: Float, blue: Float
         switch standard {
         case .bt709: (red, blue) = (0.2126, 0.0722)
@@ -663,6 +796,23 @@ struct ColourMatrix: Equatable {
             SIMD3(2 * (1 - red), -2 * red * (1 - red) / green, 0) * chroma))
         offset = SIMD3(fullRange ? 0 : 16, 128, 128) / 255
         self.chromaScale = chromaScale
+        chromaOffset = Self.chromaOffset(for: chromaScale, location: chromaLocation)
+    }
+
+    static func chromaOffset(for scale: SIMD2<Float>, location: String?) -> SIMD2<Float> {
+        guard scale != SIMD2(1, 1) else { return .zero }
+        // Metal texel centers are i + 0.5. Moving a sample half a luma pixel
+        // from the centered grid gives the opposite quarter-texel phase at half rate.
+        let phase: SIMD2<Float>
+        switch location {
+        case String(kCVImageBufferChromaLocation_Center): phase = .zero
+        case String(kCVImageBufferChromaLocation_TopLeft): phase = SIMD2(0.25, 0.25)
+        case String(kCVImageBufferChromaLocation_Top): phase = SIMD2(0, 0.25)
+        case String(kCVImageBufferChromaLocation_BottomLeft): phase = SIMD2(0.25, -0.25)
+        case String(kCVImageBufferChromaLocation_Bottom): phase = SIMD2(0, -0.25)
+        default: phase = SIMD2(0.25, 0) // Left (H.264/HEVC progressive 4:2:0 default).
+        }
+        return SIMD2(scale.x == 1 ? 0 : phase.x, scale.y == 1 ? 0 : phase.y)
     }
 
     func rgb(_ sample: SIMD3<Float>) -> SIMD3<Float> {

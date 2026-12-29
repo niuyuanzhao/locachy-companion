@@ -153,10 +153,7 @@ final class ViewerDecoder {
     static func pixelFormat(_ format: CMVideoFormatDescription) -> OSType {
         let full = CMFormatDescriptionGetExtension(
             format, extensionKey: kCMFormatDescriptionExtension_FullRangeVideo) as? Bool ?? false
-        let atoms = CMFormatDescriptionGetExtension(
-            format, extensionKey: kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms) as? [String: Any]
-        // ISO/IEC 14496-15, HEVCDecoderConfigurationRecord: byte 16 ends in chromaFormat.
-        if let record = atoms?["hvcC"] as? Data, record.count > 16, record[record.startIndex + 16] & 3 == 3 {
+        if HEVCChroma.read(format) == .yuv444 {
             return full ? kCVPixelFormatType_444YpCbCr8BiPlanarFullRange : kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
         }
         return full ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange

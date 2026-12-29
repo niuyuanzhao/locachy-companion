@@ -294,6 +294,7 @@ TARGET="$(uname -m)-apple-macos13.0"
     -framework AppKit -framework ApplicationServices -framework Carbon -framework CoreGraphics -framework CoreImage -framework CoreMedia \
     -framework CoreServices -framework CoreVideo -framework IOKit -framework Metal -framework MetalPerformanceShaders -framework Network \
     -framework ScreenCaptureKit -framework Security -framework SystemConfiguration -framework VideoToolbox \
+    -framework GameController -framework CoreHaptics \
     "$GENERATED/Mac/OriginRestore.swift" \
     "$GENERATED/Mac/VirtualCanvasSizing.swift" \
     "$GENERATED/Mac/VirtualDisplay.swift" \
@@ -340,8 +341,8 @@ cat >"$APP/Contents/Info.plist" <<'PLIST'
 <key>CFBundleIdentifier</key><string>org.locachy.extdisplay.sender</string>
 <key>CFBundleName</key><string>LOCachy Extended Display</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleShortVersionString</key><string>0.11.3</string>
-<key>CFBundleVersion</key><string>0.11.3</string>
+<key>CFBundleShortVersionString</key><string>0.11.4</string>
+<key>CFBundleVersion</key><string>0.11.4</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>LSUIElement</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>Discover, pair with and connect to LOCachy computers over Thunderbolt/USB4 or the local network.</string>

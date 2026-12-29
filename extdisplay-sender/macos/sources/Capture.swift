@@ -166,6 +166,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     // Transport queue: the live numbers, at most once per FrameStats.period.
     private let onStats: ((FrameStats) -> Void)?
     private var activeCodec = "h264"
+    private var loggedHEVCChroma = false // Under lock; one check on the first encoded sample.
     private var recovering = false
     private var resetting = false
     private var captureWidth = 0
@@ -984,9 +985,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     private func configureEncoder(width: Int, height: Int) throws {
         var created: VTCompressionSession?
-        // Omit EnableLowLatencyRateControl: on Apple Silicon it causes
-        // VideoToolbox to fall back to software encoding (~22 ms/frame) for H.264
-        // and silently downgrades HEVC 4:4:4 to 4:2:0.
+        // Omit EnableLowLatencyRateControl: it can select software H.264
+        // encoding or silently downgrade HEVC 4:4:4 to 4:2:0.
         let hwSpec: CFDictionary = [
             kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: kCFBooleanTrue
         ] as CFDictionary
@@ -1010,15 +1010,17 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                     outputCallback: nil, refcon: nil, compressionSessionOut: &created)
             }
             if status == noErr, let session = created {
-                if want444 {
-                    if VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
-                                            value: "HEVC_Main444_AutoLevel" as CFString) != noErr {
-                        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
-                                             value: kVTProfileLevel_HEVC_Main_AutoLevel)
+                let status444 = want444 ? VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
+                                                               value: "HEVC_Main444_AutoLevel" as CFString) : nil
+                if status444 != noErr {
+                    if let status444 {
+                        SenderLog.info("HEVC 4:4:4 profile refused (status=\(status444)); trying HEVC Main (4:2:0)")
                     }
-                } else {
-                    VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
-                                         value: kVTProfileLevel_HEVC_Main_AutoLevel)
+                    let status420 = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ProfileLevel,
+                                                         value: kVTProfileLevel_HEVC_Main_AutoLevel)
+                    if status420 != noErr {
+                        SenderLog.info("HEVC Main (4:2:0) profile refused (status=\(status420)); trying the default profile")
+                    }
                 }
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, value: kCFBooleanTrue)
@@ -1039,15 +1041,19 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_sRGB)
                 VTSessionSetProperty(session, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
-                if VTCompressionSessionPrepareToEncodeFrames(session) == noErr {
+                status = VTCompressionSessionPrepareToEncodeFrames(session)
+                if status == noErr {
+                    lock.withLock { loggedHEVCChroma = false }
                     activeCodec = "hevc"
                     encoder = session
-                    SenderLog.info("VideoToolbox encoder ready: negotiated=\(panel.codec), stream=\(activeCodec), hw=\(isUsingHardwareEncoder(session))")
+                    let profile = status444 == noErr ? "4:4:4" : "Main or default"
+                    SenderLog.info("VideoToolbox encoder ready: requested=\(panel.codec), stream=\(activeCodec), profile=\(profile), hw=\(isUsingHardwareEncoder(session)); encoded chroma not yet verified")
                     return
                 }
-                VTCompressionSessionInvalidate(session)
-                created = nil
             }
+            if let created { VTCompressionSessionInvalidate(created) }
+            created = nil
+            SenderLog.info("Could not create or prepare the \(panel.codec) encoder (status=\(status)); falling back to H.264")
         }
         var status = VTCompressionSessionCreate(
             allocator: nil, width: Int32(width), height: Int32(height), codecType: kCMVideoCodecType_H264,
@@ -1080,7 +1086,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
         activeCodec = "h264"
         encoder = created
-        SenderLog.info("VideoToolbox encoder ready: negotiated=\(panel.codec), stream=\(activeCodec), hw=\(isUsingHardwareEncoder(created))")
+        SenderLog.info("VideoToolbox encoder ready: requested=\(panel.codec), stream=\(activeCodec), hw=\(isUsingHardwareEncoder(created))")
     }
 
     private enum SubmitOutcome {
@@ -1311,6 +1317,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let encodeMs = max(0.0, (encodeDone - frameStart) * 1000.0)
         var shouldSend = false
         var hasPending = false
+        var checkChroma = false
         lock.lock()
         if stopped {
             pacer.finishEncode(handoffToSend: false)
@@ -1318,8 +1325,21 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             pacer.finishEncode(handoffToSend: true)
             shouldSend = true
             hasPending = frames.waiting != nil
+            checkChroma = activeCodec == "hevc" && !loggedHEVCChroma
+            if checkChroma { loggedHEVCChroma = true }
         }
         lock.unlock()
+        if checkChroma {
+            if let format = CMSampleBufferGetFormatDescription(sample), let actual = HEVCChroma.read(format) {
+                let wanted: HEVCChroma = panel.codec == "hevc420" ? .yuv420 : .yuv444
+                let fallback = wanted == .yuv444 && actual == .yuv420
+                let result = fallback ? "; fell back from requested 4:4:4"
+                    : actual == wanted ? "" : "; differs from requested \(wanted.label)"
+                SenderLog.info("HEVC encoded chroma: \(actual.label)\(result)")
+            } else {
+                SenderLog.info("HEVC encoded chroma unverified: first sample has no usable hvcC record")
+            }
+        }
         if hasPending {
             sampleQueue.async { [weak self] in
                 self?.drainPendingFrame(forceAdmission: false)
