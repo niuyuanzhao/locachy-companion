@@ -93,6 +93,26 @@ struct ScreenScale: Equatable {
         CGSize(width: (points.width * factor).rounded(), height: (points.height * factor).rounded())
     }
 
+    // WindowServer backing pixels for a view on this display.
+    func backingPixels(for points: CGSize) -> CGSize {
+        CGSize(width: (points.width * backingScale).rounded(), height: (points.height * backingScale).rounded())
+    }
+
+    // Metal drawable dimensions and stream-to-drawable upscale factor.
+    // On a scaled display (e.g. a 3840x2160 panel at 3008x1692 with 6016x3384 2x
+    // WindowServer backing), macOS composites even full-screen layers through the
+    // scaled desktop buffer. Targeting exact WindowServer backing pixels in Metal
+    // and upscaling the physical-resolution stream with Lanczos-3 eliminates
+    // WindowServer's blurry bilinear resample while keeping the remote GPU at
+    // physical panel pixels. On uncapped displays, backing == physical (1:1).
+    func drawablePixels(for points: CGSize) -> CGSize {
+        capped ? backingPixels(for: points) : pixels(for: points)
+    }
+
+    var drawableUpscale: Double {
+        capped ? backingScale / factor : 1.0
+    }
+
     func pixelPoint(for topLeftPoint: CGPoint) -> CGPoint {
         CGPoint(x: topLeftPoint.x * factor, y: topLeftPoint.y * factor)
     }

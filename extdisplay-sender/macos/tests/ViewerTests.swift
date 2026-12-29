@@ -81,6 +81,13 @@ enum ViewerTests {
         let fullPx = s4k.pixels(for: CGSize(width: 3008, height: 1692))
         check(StreamSize(fitting: Int(fullPx.width), Int(fullPx.height)) == StreamSize(fitting: 3840, 2160),
               "full screen on 4K@3008x1692 requests exact 3840x2160")
+        // On a scaled 4K display, both windowed and full-screen drawables target exact 2x
+        // WindowServer backing pixels with 47/30 Metal Lanczos-3 upsampling while the
+        // remote machine encodes only physical panel pixels.
+        check(s4k.drawablePixels(for: CGSize(width: 3008, height: 1634)) == CGSize(width: 6016, height: 3268)
+              && s4k.drawablePixels(for: CGSize(width: 3008, height: 1692)) == CGSize(width: 6016, height: 3384)
+              && abs(s4k.drawableUpscale - 47.0 / 30.0) < 1e-9,
+              "scaled 4K targets exact 2x WindowServer backing with 47/30 Metal upscale while streaming physical pixels")
 
         // Same 4K panel in explicit 1x low-res 1920x1080 never upscales past backingScale = 1.
         let s1x = ScreenScale.resolve(framePoints: CGSize(width: 1920, height: 1080), backingScale: 1, modes: modes4k)

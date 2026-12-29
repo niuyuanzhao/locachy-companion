@@ -38,23 +38,97 @@ final class ViewerSurface {
     #include <metal_stdlib>
     using namespace metal;
     struct Colour { float3x3 matrix; float3 offset; float2 chromaScale; };
+    struct Scaling { float2 reduced; int2 maxLuma; int2 maxChroma; };
     vertex float4 cover(uint corner [[vertex_id]]) {
         return float4(corner == 1 ? 3 : -1, corner == 2 ? -3 : 1, 0, 1);
     }
-    // Luma is read, not sampled, unless the picture is enlarged (reduced: its
-    // pixels in one of the screen's). Chroma at 4:4:4 lands on its own sample's
-    // centre, so it is read unchanged too; at 4:2:0 it lies between two pixels,
-    // as the sender averaged it.
+    // Six-tap Lanczos-3 weights for fractional offset f in [0, 1), taps k = -2..3.
+    // sin(pi*(f-k)) = (-1)^k * sin(pi*f); the common sin(pi*f) factor cancels on
+    // normalization, leaving one sincos(pi*f/3) evaluation per axis.
+    static inline void lanczos3_weights(float f, thread float w[6]) {
+        if (f < 1e-5f) {
+            w[0] = 0.0f; w[1] = 0.0f; w[2] = 1.0f; w[3] = 0.0f; w[4] = 0.0f; w[5] = 0.0f;
+            return;
+        }
+        if (f > 1.0f - 1e-5f) {
+            w[0] = 0.0f; w[1] = 0.0f; w[2] = 0.0f; w[3] = 1.0f; w[4] = 0.0f; w[5] = 0.0f;
+            return;
+        }
+        float c;
+        float s = sincos(f * 1.0471975512f, c); // pi / 3
+        constexpr float h = 0.8660254037844386f;
+        float hs = 0.5f * s;
+        float hc = h * c;
+        float t0 = f + 2.0f, t1 = f + 1.0f, t2 = f, t3 = f - 1.0f, t4 = f - 2.0f, t5 = f - 3.0f;
+        w[0] = (-hs + hc) / (t0 * t0);
+        w[1] = (-hs - hc) / (t1 * t1);
+        w[2] = ( s      ) / (t2 * t2);
+        w[3] = (-hs + hc) / (t3 * t3);
+        w[4] = (-hs - hc) / (t4 * t4);
+        w[5] = ( s      ) / (t5 * t5);
+        float inv = 1.0f / (w[0] + w[1] + w[2] + w[3] + w[4] + w[5]);
+        for (int i = 0; i < 6; ++i) w[i] *= inv;
+    }
+    static inline float lanczos3_luma(texture2d<float> tex, float2 from, int2 maxCoord) {
+        float2 p = from - 0.5f;
+        int2 base = int2(floor(p));
+        float2 f = p - float2(base);
+        float wx[6], wy[6];
+        lanczos3_weights(f.x, wx);
+        lanczos3_weights(f.y, wy);
+        uint xs[6];
+        for (int i = 0; i < 6; ++i) xs[i] = uint(clamp(base.x + i - 2, 0, maxCoord.x));
+        float sum = 0.0f;
+        for (int j = 0; j < 6; ++j) {
+            uint y = uint(clamp(base.y + j - 2, 0, maxCoord.y));
+            float row = 0.0f;
+            for (int i = 0; i < 6; ++i) row += wx[i] * tex.read(uint2(xs[i], y)).r;
+            sum += wy[j] * row;
+        }
+        return sum;
+    }
+    static inline float2 lanczos3_chroma(texture2d<float> tex, float2 from, int2 maxCoord) {
+        float2 p = from - 0.5f;
+        int2 base = int2(floor(p));
+        float2 f = p - float2(base);
+        float wx[6], wy[6];
+        lanczos3_weights(f.x, wx);
+        lanczos3_weights(f.y, wy);
+        uint xs[6];
+        for (int i = 0; i < 6; ++i) xs[i] = uint(clamp(base.x + i - 2, 0, maxCoord.x));
+        float2 sum = float2(0.0f);
+        for (int j = 0; j < 6; ++j) {
+            uint y = uint(clamp(base.y + j - 2, 0, maxCoord.y));
+            float2 row = float2(0.0f);
+            for (int i = 0; i < 6; ++i) row += wx[i] * tex.read(uint2(xs[i], y)).rg;
+            sum += wy[j] * row;
+        }
+        return sum;
+    }
+    // Luma is read unchanged at 1:1, and upsampled with Lanczos-3 when the drawable
+    // is larger than the stream (scaled desktop backing or encoder-limited full screen).
+    // 4:4:4 chroma follows luma; 4:2:0 chroma uses linear filtering between its half-rate samples.
     fragment float4 colour_of(float4 at [[position]], constant Colour &colour [[buffer(0)]],
-                            constant float2 &reduced [[buffer(1)]],
+                            constant Scaling &scaling [[buffer(1)]],
                             texture2d<float> luma [[texture(0)]], texture2d<float> chroma [[texture(1)]]) {
         constexpr sampler between(coord::pixel, address::clamp_to_edge, filter::linear);
-        float2 from = at.xy * reduced;
-        float y = reduced.x == 1 && reduced.y == 1 ? luma.read(uint2(at.xy)).r : luma.sample(between, from).r;
-        float3 ycc = float3(y, chroma.sample(between, from * colour.chromaScale).rg);
+        float2 from = at.xy * scaling.reduced;
+        bool exact = scaling.reduced.x == 1.0f && scaling.reduced.y == 1.0f;
+        bool fullChroma = colour.chromaScale.x == 1.0f && colour.chromaScale.y == 1.0f;
+        float y = exact ? luma.read(uint2(at.xy)).r : lanczos3_luma(luma, from, scaling.maxLuma);
+        float2 uv = exact && fullChroma ? chroma.read(uint2(at.xy)).rg
+            : (!exact && fullChroma ? lanczos3_chroma(chroma, from, scaling.maxChroma)
+                : chroma.sample(between, from * colour.chromaScale).rg);
+        float3 ycc = float3(y, uv);
         return float4(saturate(colour.matrix * (ycc - colour.offset)), 1);
     }
     """
+
+    private struct ScalingUniform {
+        var reduced: SIMD2<Float>
+        var maxLuma: SIMD2<Int32>
+        var maxChroma: SIMD2<Int32>
+    }
 
     let layer = CAMetalLayer()
     private let queue = DispatchQueue(label: "locachy.viewer.render", qos: .userInteractive, autoreleaseFrequency: .workItem)
@@ -66,6 +140,8 @@ final class ViewerSurface {
     private var waiting: Picture?
     private var last: Picture? // For drawing again when the window has changed.
     private var drawableSize = CGSize.zero
+    private var physicalSize = CGSize.zero
+    private var upscale = 1.0
     private var limit: StreamLimit?
     private var refresh: TimeInterval = 1 / 60
     private var visible = false
@@ -103,17 +179,21 @@ final class ViewerSurface {
         layer.backgroundColor = .black
     }
 
-    // The view's size in pixels and the time between two refreshes of its
-    // screen. Main thread; draws the last picture again.
-    func resize(_ size: CGSize, limit: StreamLimit?, scale: CGFloat, refresh: TimeInterval) {
+    // The drawable size, physical stream pixel size, stream-to-drawable upscale factor,
+    // and screen refresh interval. Main thread; draws the last picture again.
+    func resize(_ size: CGSize, physical: CGSize, upscale: Double, limit: StreamLimit?,
+                scale: CGFloat, fullScreen: Bool, refresh: TimeInterval) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.contentsScale = scale
+        // Full screen uses .resize so Apple Silicon Direct-to-Display can scan out
+        // a physical-resolution drawable (e.g. 3840x2160) straight to the panel.
+        layer.contentsGravity = fullScreen ? .resize : .topLeft
         CATransaction.commit()
         lock.lock()
-        let changed = drawableSize != size || limit != self.limit
+        let changed = drawableSize != size || physicalSize != physical || abs(self.upscale - upscale) > 1e-6 || limit != self.limit
         if changed || refresh != self.refresh { glass = GlassQueue() } // Another way to the glass, maybe.
-        (drawableSize, self.limit, self.refresh) = (size, limit, refresh)
+        (drawableSize, physicalSize, self.upscale, self.limit, self.refresh) = (size, physical, upscale, limit, refresh)
         lock.unlock()
         if changed { drawAgain() }
     }
@@ -171,10 +251,11 @@ final class ViewerSurface {
         lock.lock()
         let fresh = waiting
         if let fresh { (waiting, last) = (nil, fresh) }
-        let picture = last, limit = self.limit, behind = underWay > 0, turn = self.turn
+        let picture = last, physical = physicalSize, upscale = self.upscale, limit = self.limit, behind = underWay > 0, turn = self.turn
         missed = ready && drawable == nil
         lock.unlock()
-        guard let drawable, let buffer = commands.makeCommandBuffer(), encode(picture, limit, on: drawable.texture, buffer) else {
+        guard let drawable, let buffer = commands.makeCommandBuffer(),
+              encode(picture, physical: physical, upscale: upscale, limit: limit, on: drawable.texture, buffer) else {
             fresh?.report(.dropped)
             return
         }
@@ -207,7 +288,8 @@ final class ViewerSurface {
         if again { drawAgain() }
     }
 
-    private func encode(_ picture: Picture?, _ limit: StreamLimit?, on target: MTLTexture, _ buffer: MTLCommandBuffer) -> Bool {
+    private func encode(_ picture: Picture?, physical: CGSize, upscale: Double, limit: StreamLimit?,
+                        on target: MTLTexture, _ buffer: MTLCommandBuffer) -> Bool {
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .clear
@@ -220,17 +302,27 @@ final class ViewerSurface {
         guard let luma = texture(picture.buffer, plane: 0, .r8Unorm), let chroma = texture(picture.buffer, plane: 1, .rg8Unorm),
               let lumaTexture = CVMetalTextureGetTexture(luma), let chromaTexture = CVMetalTextureGetTexture(chroma),
               let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
-        let shown = picture.size.shown(in: CGSize(width: target.width, height: target.height), limit: limit)
+        let viewPhysical = physical.width >= 1 && physical.height >= 1
+            ? physical : CGSize(width: target.width, height: target.height)
+        let shownPhysical = picture.size.shown(in: viewPhysical, limit: limit)
+        let shown = CGSize(width: shownPhysical.width * upscale, height: shownPhysical.height * upscale)
         let across = Double(picture.size.width) / shown.width, down = Double(picture.size.height) / shown.height
-        let width = min(shown.width, Double(lumaTexture.width) / across), height = min(shown.height, Double(lumaTexture.height) / down)
+        let width = min(shown.width, Double(lumaTexture.width) / across, Double(target.width))
+        let height = min(shown.height, Double(lumaTexture.height) / down, Double(target.height))
         var colour = Self.colour(picture.buffer, chroma: chromaTexture, luma: lumaTexture)
-        var reduced = SIMD2(Float(across), Float(down))
+        var scaling = ScalingUniform(
+            reduced: SIMD2(Float(across), Float(down)),
+            maxLuma: SIMD2(Int32(max(0, min(picture.size.width, lumaTexture.width) - 1)),
+                           Int32(max(0, min(picture.size.height, lumaTexture.height) - 1))),
+            maxChroma: SIMD2(Int32(max(0, min(picture.size.width, chromaTexture.width) - 1)),
+                             Int32(max(0, min(picture.size.height, chromaTexture.height) - 1)))
+        )
         encoder.setRenderPipelineState(pipeline)
-        encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: width, height: height, znear: 0, zfar: 1))
-        encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: min(Int(width.rounded()), target.width),
-                                               height: min(Int(height.rounded()), target.height)))
+        encoder.setViewport(MTLViewport(originX: 0, originY: 0, width: max(1, width), height: max(1, height), znear: 0, zfar: 1))
+        encoder.setScissorRect(MTLScissorRect(x: 0, y: 0, width: max(1, min(Int(width.rounded()), target.width)),
+                                               height: max(1, min(Int(height.rounded()), target.height))))
         encoder.setFragmentBytes(&colour, length: MemoryLayout<ColourMatrix>.stride, index: 0)
-        encoder.setFragmentBytes(&reduced, length: MemoryLayout<SIMD2<Float>>.stride, index: 1)
+        encoder.setFragmentBytes(&scaling, length: MemoryLayout<ScalingUniform>.stride, index: 1)
         encoder.setFragmentTexture(lumaTexture, index: 0)
         encoder.setFragmentTexture(chromaTexture, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)

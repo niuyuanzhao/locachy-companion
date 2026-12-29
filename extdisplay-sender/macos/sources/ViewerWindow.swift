@@ -27,6 +27,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     private(set) var appeared = false
     private var asleep = false
     private var inFullScreen = false // From the start of the change to it until the end of the change back.
+    private var fullScreenActive = false // True only while fully inside native full screen (Direct-to-Display eligible).
     private var fullScreenKey: String { frameKey + " full screen" }
     private var screenScale = ScreenScale.unscaled(1)
     private var cachedScaleKey: String?
@@ -66,17 +67,16 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         backgroundColor = .black
         appearance = NSAppearance(named: .darkAqua)
         delegate = self
-        let content = NSView()
-        buildContent(in: content)
+        buildContent()
         if !setFrameUsingName(frameKey) { center() }
-        content.layoutSubtreeIfNeeded() // The first request needs the size before the window is seen.
+        picture.layoutSubtreeIfNeeded() // The first request needs the size before the window is seen.
         refreshScreenScale()
         setTitle()
         observe()
     }
 
-    private func buildContent(in content: NSView) {
-        contentView = content
+    private func buildContent() {
+        contentView = picture
         for (label, size, colour) in [(message, 15, NSColor.white), (detail, 11, .lightGray)] as [(NSTextField, CGFloat, NSColor)] {
             label.isSelectable = true
             label.alignment = .center
@@ -94,16 +94,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         overlay.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         overlay.wantsLayer = true
         overlay.layer?.backgroundColor = .black
-        for view in [picture, overlay] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            content.addSubview(view)
-            NSLayoutConstraint.activate([
-                view.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-                view.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-                view.topAnchor.constraint(equalTo: content.topAnchor),
-                view.bottomAnchor.constraint(equalTo: content.bottomAnchor)
-            ])
-        }
+        overlay.translatesAutoresizingMaskIntoConstraints = false
         // The text wraps instead of keeping the window wide: any size can be asked for.
         for axis in [NSLayoutConstraint.Orientation.horizontal, .vertical] {
             again.setContentCompressionResistancePriority(.defaultLow, for: axis)
@@ -164,13 +155,24 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         geometryChanged() // Its screen is certain only now.
     }
 
-    // Nil: the picture is shown and takes input.
+    // Nil: the picture is shown and takes input. Detaching the overlay leaves
+    // the opaque CAMetalLayer as the sole layer in the window for Direct-to-Display.
     func setMessage(_ text: String?, detail reason: String? = nil, canConnectAgain: Bool = false) {
         message.stringValue = text ?? ""
         detail.stringValue = reason ?? ""
         detail.isHidden = reason == nil
         again.isHidden = !canConnectAgain
-        overlay.isHidden = text == nil
+        if text == nil {
+            overlay.removeFromSuperview()
+        } else if overlay.superview !== picture {
+            picture.addSubview(overlay)
+            NSLayoutConstraint.activate([
+                overlay.leadingAnchor.constraint(equalTo: picture.leadingAnchor),
+                overlay.trailingAnchor.constraint(equalTo: picture.trailingAnchor),
+                overlay.topAnchor.constraint(equalTo: picture.topAnchor),
+                overlay.bottomAnchor.constraint(equalTo: picture.bottomAnchor)
+            ])
+        }
         picture.takesInput = text == nil
         if text == nil { makeFirstResponder(picture) }
     }
@@ -376,9 +378,16 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     private func geometryChanged() {
         refreshScreenScale()
-        surface.resize(picture.pixelSize, limit: limit, scale: CGFloat(screenScale.factor),
+        let direct = fullScreenActive
+        picture.layerContentsPlacement = direct ? .scaleAxesIndependently : .topLeft
+        surface.resize(screenScale.drawablePixels(for: picture.bounds.size),
+                       physical: picture.pixelSize,
+                       upscale: screenScale.drawableUpscale,
+                       limit: limit,
+                       scale: CGFloat(screenScale.backingScale),
+                       fullScreen: direct,
                        refresh: effectiveScreen?.minimumRefreshInterval ?? 1 / 60)
-        picture.window?.invalidateCursorRects(for: picture)
+        picture.refreshCursor()
         guard isTooLarge else {
             onGeometry?()
             return
@@ -406,14 +415,21 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     func windowWillEnterFullScreen(_ notification: Notification) { inFullScreen = true }
     func windowDidFailToEnterFullScreen(_ window: NSWindow) {
         inFullScreen = false
+        fullScreenActive = false
         geometryChanged()
     }
     func windowDidEnterFullScreen(_ notification: Notification) {
+        fullScreenActive = true
         UserDefaults.standard.set(true, forKey: fullScreenKey)
+        geometryChanged()
+    }
+    func windowWillExitFullScreen(_ notification: Notification) {
+        fullScreenActive = false
         geometryChanged()
     }
     func windowDidExitFullScreen(_ notification: Notification) {
         inFullScreen = false
+        fullScreenActive = false
         UserDefaults.standard.set(false, forKey: fullScreenKey)
         geometryChanged()
     }
@@ -432,7 +448,14 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     }
     private func removeMenus() { for item in [editMenu, viewMenu] { item.menu?.removeItem(item) } }
     // A sheet takes the keyboard without the window losing its focus.
-    func windowWillBeginSheet(_ notification: Notification) { picture.release(); picture.releaseAll() }
+    func windowWillBeginSheet(_ notification: Notification) {
+        picture.release()
+        picture.releaseAll()
+        picture.setSheetOpen(true)
+    }
+    func windowDidEndSheet(_ notification: Notification) {
+        picture.setSheetOpen(false)
+    }
 
     func windowWillClose(_ notification: Notification) {
         tearDown()
@@ -456,14 +479,14 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 }
 
 // The view under the pointer. It draws nothing itself: ViewerSurface owns the layer.
-private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
+private final class PictureView: NSView {
     var onGeometry: (() -> Void)?
     var onMove: ((Movements.Movement) -> Void)?
     var onInput: (([String: Any]) -> Void)?
     var onCapture: ((Bool) -> Void)?
-    var screenScale = ScreenScale.unscaled(1) { didSet { if screenScale != oldValue { window?.invalidateCursorRects(for: self) } } }
-    var streamSize: StreamSize? { didSet { window?.invalidateCursorRects(for: self) } }
-    var limit: StreamLimit? { didSet { window?.invalidateCursorRects(for: self) } }
+    var screenScale = ScreenScale.unscaled(1) { didSet { if screenScale != oldValue { refreshCursor() } } }
+    var streamSize: StreamSize? { didSet { refreshCursor() } }
+    var limit: StreamLimit? { didSet { refreshCursor() } }
     var takesInput = false {
         didSet {
             guard takesInput != oldValue else { return }
@@ -472,7 +495,7 @@ private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
                 shownCapsLock = NSEvent.modifierFlags.contains(.capsLock)
                 if let remoteCapsLock { setCapsLock(remoteCapsLock) }
             } else { release(); releaseAll() }
-            window?.invalidateCursorRects(for: self)
+            refreshCursor()
         }
     }
     var canCapture = false
@@ -482,12 +505,13 @@ private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
 
     private var buttons = Set<Int>()
     private var position = CGPoint(x: 0.5, y: 0.5) // The last one sent, 0..1.
+    private var pointerInside = false
+    private var cursorHidden = false
+    private var sheetOpen = false
     // Caps Lock: the other end's state, and this Mac's light, which follows it while the window has the focus.
     private let capsLock = SystemCapsLockAuthority()
     private var remoteCapsLock: Bool?
     private var shownCapsLock = false, ownCapsLock: Bool?
-
-    private static let noCursor = NSCursor(image: NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }, hotSpot: .zero)
 
     init(layer: CALayer) {
         super.init(frame: .zero)
@@ -495,58 +519,69 @@ private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
         wantsLayer = true
         layerContentsRedrawPolicy = .never
         layerContentsPlacement = .topLeft
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved], owner: self))
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .inVisibleRect, .mouseMoved, .mouseEnteredAndExited], owner: self))
     }
     required init?(coder: NSCoder) { nil }
+    deinit {
+        if cursorHidden { NSCursor.unhide() }
+    }
 
     private var hosted: CALayer!
     override func makeBackingLayer() -> CALayer { hosted }
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    // Prevent AppKit from resetting the Metal layer's contentsScale back to the
-    // oversampled backingScaleFactor on scaled displays (NSView.h).
-    func layer(_ layer: CALayer, shouldInheritContentsScale newScale: CGFloat, from window: NSWindow) -> Bool { false }
-
-    private func syncLayerScale() {
-        let wanted = CGFloat(screenScale.factor)
-        guard hosted != nil, hosted.contentsScale != wanted else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        hosted.contentsScale = wanted
-        CATransaction.commit()
-    }
-
-    override func layout() {
-        super.layout()
-        syncLayerScale()
-    }
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         onGeometry?()
-        syncLayerScale()
     }
 
-    // Whole drawable pixels in the physical-panel density managed by ViewerWindow.
+    // Whole physical pixels for stream requests and pointer mapping.
     var pixelSize: CGSize { screenScale.pixels(for: bounds.size) }
 
     override func setFrameSize(_ size: NSSize) {
         super.setFrameSize(size)
         onGeometry?()
-        syncLayerScale()
     }
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         onGeometry?()
-        syncLayerScale()
     }
 
     // MARK: - Pointer
 
-    // The stream has its own pointer.
-    override func resetCursorRects() {
-        if takesInput { addCursorRect(shown, cursor: Self.noCursor) }
+    // The stream draws its own pointer. Hiding the macOS cursor natively avoids
+    // a custom cursor image, which can force full-screen Metal layers out of Direct-to-Display.
+    private func updateCursorHidden() {
+        let want = captured || (takesInput && !sheetOpen && window?.isKeyWindow == true && pointerInside)
+        guard want != cursorHidden else { return }
+        cursorHidden = want
+        if want { NSCursor.hide() } else { NSCursor.unhide() }
+    }
+
+    func setSheetOpen(_ open: Bool) {
+        sheetOpen = open
+        refreshCursor()
+    }
+
+    func refreshCursor(windowPoint: NSPoint? = nil) {
+        guard takesInput, !sheetOpen, streamSize != nil, let window, window.isKeyWindow else {
+            pointerInside = false
+            updateCursorHidden()
+            return
+        }
+        let point = convert(windowPoint ?? window.mouseLocationOutsideOfEventStream, from: nil)
+        pointerInside = bounds.contains(point) && shown.contains(point)
+        updateCursorHidden()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        refreshCursor(windowPoint: event.locationInWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        pointerInside = false
+        updateCursorHidden()
     }
 
     // The picture on the screen, in drawable pixels, as ViewerSurface draws it.
@@ -570,6 +605,7 @@ private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
     }
 
     private func moved(_ event: NSEvent) {
+        refreshCursor(windowPoint: event.locationInWindow)
         guard let point = track(event) else { return }
         if captured {
             // In the stream's pixels. Enlarged, one is more than one of the screen's.
@@ -615,10 +651,10 @@ private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
         // Quartz counts down from the top of the first screen.
         CGWarpMouseCursorPosition(CGPoint(x: centre.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - centre.y))
         CGAssociateMouseAndMouseCursorPosition(0)
-        NSCursor.hide()
         // A merged event carries the unaccelerated movement of its last part only.
         NSEvent.isMouseCoalescingEnabled = false
         captured = true
+        updateCursorHidden()
         onCapture?(true)
     }
 
@@ -626,8 +662,8 @@ private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
         guard captured else { return }
         captured = false
         CGAssociateMouseAndMouseCursorPosition(1)
-        NSCursor.unhide()
         NSEvent.isMouseCoalescingEnabled = true
+        refreshCursor()
         onCapture?(false)
     }
 
@@ -670,9 +706,12 @@ private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
             shownCapsLock = NSEvent.modifierFlags.contains(.capsLock)
             ownCapsLock = shownCapsLock
             if let remoteCapsLock { setCapsLock(remoteCapsLock) }
+            refreshCursor()
         } else {
             release()
             releaseAll()
+            pointerInside = false
+            updateCursorHidden()
             returnCapsLock()
             ownCapsLock = nil
         }
@@ -683,6 +722,8 @@ private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
     func endInput() {
         release()
         releaseAll()
+        pointerInside = false
+        updateCursorHidden()
         returnCapsLock()
         remoteCapsLock = nil
     }
