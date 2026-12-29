@@ -28,6 +28,9 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     private var asleep = false
     private var inFullScreen = false // From the start of the change to it until the end of the change back.
     private var fullScreenKey: String { frameKey + " full screen" }
+    private var screenScale = ScreenScale.unscaled(1)
+    private var cachedScaleKey: String?
+    private var loggedScaleKey: String?
 
     private lazy var viewMenu: NSMenuItem = {
         let menu = NSMenu(title: "View")
@@ -67,6 +70,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         buildContent(in: content)
         if !setFrameUsingName(frameKey) { center() }
         content.layoutSubtreeIfNeeded() // The first request needs the size before the window is seen.
+        refreshScreenScale()
         setTitle()
         observe()
     }
@@ -129,7 +133,10 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         func on(_ center: NotificationCenter, _ name: Notification.Name, _ body: @escaping () -> Void) {
             screenObservers.append((center, center.addObserver(forName: name, object: nil, queue: .main) { _ in body() }))
         }
-        on(.default, NSApplication.didChangeScreenParametersNotification) { [weak self] in self?.geometryChanged() }
+        on(.default, NSApplication.didChangeScreenParametersNotification) { [weak self] in
+            self?.cachedScaleKey = nil
+            self?.geometryChanged()
+        }
         let workspace = NSWorkspace.shared.notificationCenter
         on(workspace, NSWorkspace.screensDidSleepNotification) { [weak self] in self?.setAsleep(true) }
         on(workspace, NSWorkspace.screensDidWakeNotification) { [weak self] in self?.setAsleep(false) }
@@ -181,7 +188,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     var request: DisplayRequest {
         let pixels = picture.pixelSize
         return DisplayRequest(size: StreamSize(fitting: Int(pixels.width), Int(pixels.height)),
-                              scale: backingScaleFactor, rate: screen?.maximumFramesPerSecond ?? 60).within(limit)
+                              scale: screenScale.factor, rate: effectiveScreen?.maximumFramesPerSecond ?? 60).within(limit)
     }
 
     // The most the other computer encodes. Outside full screen the window grows no larger.
@@ -198,8 +205,12 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     // person is changing the window right now or it fills the screen.
     func setStream(_ size: StreamSize, adapt: Bool) {
         picture.streamSize = size
-        guard adapt, !inLiveResize, !inFullScreen,
-              picture.pixelSize != CGSize(width: size.width, height: size.height) else { return }
+        guard adapt, !inLiveResize, !inFullScreen else { return }
+        let cur = picture.pixelSize
+        let currentMatch = screenScale.capped
+            ? StreamSize(fitting: Int(cur.width), Int(cur.height)) == size
+            : cur == CGSize(width: size.width, height: size.height)
+        guard !currentMatch else { return }
         setPixels(size)
     }
 
@@ -212,8 +223,60 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     // MARK: - Size
 
+    private var effectiveScreen: NSScreen? {
+        if let screen { return screen }
+        let area: (NSRect) -> CGFloat = { $0.isNull || $0.isEmpty ? 0 : $0.width * $0.height }
+        return NSScreen.screens.max(by: { area($0.frame.intersection(frame)) < area($1.frame.intersection(frame)) }) ?? NSScreen.main
+    }
+
+    private func refreshScreenScale(force: Bool = false) {
+        guard let target = effectiveScreen else {
+            cachedScaleKey = nil
+            screenScale = .unscaled(backingScaleFactor)
+            picture.screenScale = screenScale
+            return
+        }
+        let backing = Double(target.backingScaleFactor)
+        let rawID = (target.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+        let key = "\(rawID):\(Int(target.frame.width))x\(Int(target.frame.height)):\(backing)"
+        if !force && key == cachedScaleKey { return }
+        cachedScaleKey = key
+        let displayID: CGDirectDisplayID = {
+            guard rawID != 0 else { return 0 }
+            if CGDisplayIsInMirrorSet(rawID) != 0 {
+                let primary = CGDisplayMirrorsDisplay(rawID)
+                if primary != kCGNullDirectDisplay { return primary }
+            }
+            return rawID
+        }()
+        var samples: [DisplayModeSample] = []
+        if displayID != 0 {
+            let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+            if let modes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode] {
+                samples = modes.map {
+                    DisplayModeSample(pointsWidth: $0.width, pointsHeight: $0.height,
+                                      pixelWidth: $0.pixelWidth, pixelHeight: $0.pixelHeight, ioFlags: $0.ioFlags)
+                }
+            }
+        }
+        let rotation = displayID != 0 ? CGDisplayRotation(displayID) : 0
+        let resolved = ScreenScale.resolve(framePoints: target.frame.size, backingScale: backing,
+                                           modes: samples, rotationDegrees: rotation)
+        screenScale = resolved
+        picture.screenScale = resolved
+        let logKey = "\(displayID):\(Int(target.frame.width))x\(Int(target.frame.height)):\(backing):\(resolved.panelPixels?.description ?? "none")"
+        if logKey != loggedScaleKey {
+            loggedScaleKey = logKey
+            if resolved.capped, let panel = resolved.panelPixels {
+                SenderLog.info("View of \(name): display \(displayID) is \(panel) at \(Int(target.frame.width))x\(Int(target.frame.height)) (\(backing)x backing); using \(String(format: "%.3f", resolved.factor))x physical scale")
+            } else if resolved.panelPixels == nil && backing > 1 && displayID != 0 {
+                SenderLog.info("View of \(name): display \(displayID) reported no unambiguous native panel mode; using \(backing)x backing scale")
+            }
+        }
+    }
+
     private func setPixels(_ size: StreamSize) {
-        let content = NSSize(width: Double(size.width) / backingScaleFactor, height: Double(size.height) / backingScaleFactor)
+        let content = screenScale.contentPoints(for: size)
         var frame = frameRect(forContentRect: NSRect(origin: .zero, size: content))
         frame.origin = NSPoint(x: self.frame.minX, y: self.frame.maxY - frame.height) // The title bar stays where it is.
         setFrame(frame, display: true)
@@ -230,8 +293,9 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     // so the limit is kept where a size comes from: the person's dragging,
     // the zoom button, and for everything else geometryChanged.
     private func withinLimit(_ frame: NSSize) -> NSSize {
+        refreshScreenScale()
         guard let limit, !inFullScreen else { return frame }
-        let content = NSRect(x: 0, y: 0, width: Double(limit.width) / backingScaleFactor, height: Double(limit.height) / backingScaleFactor)
+        let content = NSRect(origin: .zero, size: screenScale.maxContentPoints(for: limit))
         let most = frameRect(forContentRect: content).size
         return NSSize(width: min(frame.width, most.width), height: min(frame.height, most.height))
     }
@@ -261,7 +325,9 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         row.frame = NSRect(x: 0, y: 0, width: 240, height: 24)
         let alert = NSAlert()
         alert.messageText = "Size of \(name)'s screen"
-        alert.informativeText = "One pixel there is one pixel here. Any even width and height will do"
+        alert.informativeText = (screenScale.capped
+            ? "Sized to this display's physical pixels. Any even width and height will do"
+            : "One pixel there is one pixel here. Any even width and height will do")
             + (limit.map { ", up to \($0): \(name)'s GPU encodes no more." } ?? ".")
         alert.addButton(withTitle: "Use")
         alert.addButton(withTitle: "Cancel")
@@ -309,7 +375,10 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     private var takesInput: Bool { picture.takesInput && isKeyWindow && attachedSheet == nil }
 
     private func geometryChanged() {
-        surface.resize(picture.pixelSize, limit: limit, scale: backingScaleFactor, refresh: screen?.minimumRefreshInterval ?? 1 / 60)
+        refreshScreenScale()
+        surface.resize(picture.pixelSize, limit: limit, scale: CGFloat(screenScale.factor),
+                       refresh: effectiveScreen?.minimumRefreshInterval ?? 1 / 60)
+        picture.window?.invalidateCursorRects(for: picture)
         guard isTooLarge else {
             onGeometry?()
             return
@@ -387,11 +456,12 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 }
 
 // The view under the pointer. It draws nothing itself: ViewerSurface owns the layer.
-private final class PictureView: NSView {
+private final class PictureView: NSView, NSViewLayerContentScaleDelegate {
     var onGeometry: (() -> Void)?
     var onMove: ((Movements.Movement) -> Void)?
     var onInput: (([String: Any]) -> Void)?
     var onCapture: ((Bool) -> Void)?
+    var screenScale = ScreenScale.unscaled(1) { didSet { if screenScale != oldValue { window?.invalidateCursorRects(for: self) } } }
     var streamSize: StreamSize? { didSet { window?.invalidateCursorRects(for: self) } }
     var limit: StreamLimit? { didSet { window?.invalidateCursorRects(for: self) } }
     var takesInput = false {
@@ -434,19 +504,42 @@ private final class PictureView: NSView {
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    // Whole pixels: the view fills the window's content, which starts on one.
-    var pixelSize: CGSize {
-        let size = convertToBacking(bounds).size
-        return CGSize(width: size.width.rounded(), height: size.height.rounded())
+    // Prevent AppKit from resetting the Metal layer's contentsScale back to the
+    // oversampled backingScaleFactor on scaled displays (NSView.h).
+    func layer(_ layer: CALayer, shouldInheritContentsScale newScale: CGFloat, from window: NSWindow) -> Bool { false }
+
+    private func syncLayerScale() {
+        let wanted = CGFloat(screenScale.factor)
+        guard hosted != nil, hosted.contentsScale != wanted else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hosted.contentsScale = wanted
+        CATransaction.commit()
     }
+
+    override func layout() {
+        super.layout()
+        syncLayerScale()
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onGeometry?()
+        syncLayerScale()
+    }
+
+    // Whole drawable pixels in the physical-panel density managed by ViewerWindow.
+    var pixelSize: CGSize { screenScale.pixels(for: bounds.size) }
 
     override func setFrameSize(_ size: NSSize) {
         super.setFrameSize(size)
         onGeometry?()
+        syncLayerScale()
     }
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         onGeometry?()
+        syncLayerScale()
     }
 
     // MARK: - Pointer
@@ -456,12 +549,12 @@ private final class PictureView: NSView {
         if takesInput { addCursorRect(shown, cursor: Self.noCursor) }
     }
 
-    // The picture on the screen, in pixels, as ViewerSurface draws it.
+    // The picture on the screen, in drawable pixels, as ViewerSurface draws it.
     private var shownPixels: CGSize { streamSize?.shown(in: pixelSize, limit: limit) ?? .zero }
 
     // The part of the picture that is in the view, in points.
     private var shown: NSRect {
-        let size = convertFromBacking(shownPixels)
+        let size = screenScale.points(for: shownPixels)
         return NSRect(x: 0, y: bounds.height - size.height, width: size.width, height: size.height).intersection(bounds)
     }
 
@@ -470,7 +563,7 @@ private final class PictureView: NSView {
         guard takesInput, streamSize != nil else { return nil }
         if captured { return position }
         let point = convert(event.locationInWindow, from: nil)
-        let pixel = convertToBacking(NSPoint(x: point.x, y: bounds.height - point.y))
+        let pixel = screenScale.pixelPoint(for: CGPoint(x: point.x, y: bounds.height - point.y))
         guard let found = WirePointer.normalized(pixel, in: shownPixels, clamped: !buttons.isEmpty) else { return nil }
         position = found
         return found
@@ -480,8 +573,10 @@ private final class PictureView: NSView {
         guard let point = track(event) else { return }
         if captured {
             // In the stream's pixels. Enlarged, one is more than one of the screen's.
-            let delta = WirePointer.motion(event), reduced = Double(streamSize?.width ?? 0) / shownPixels.width
-            if delta != .zero { onMove?(.motion(CGPoint(x: delta.x * reduced, y: delta.y * reduced))) }
+            let delta = WirePointer.motion(event)
+            let sx = Double(streamSize?.width ?? 0) / shownPixels.width
+            let sy = Double(streamSize?.height ?? 0) / shownPixels.height
+            if delta != .zero { onMove?(.motion(CGPoint(x: delta.x * sx, y: delta.y * sy))) }
         } else {
             onMove?(.pointer(point))
         }
@@ -505,7 +600,8 @@ private final class PictureView: NSView {
     override func otherMouseDown(with event: NSEvent) { button(event, down: true) }
     override func otherMouseUp(with event: NSEvent) { button(event, down: false) }
     override func scrollWheel(with event: NSEvent) {
-        guard window?.isKeyWindow == true, track(event) != nil else { return }
+        guard window?.isKeyWindow == true, let point = track(event) else { return }
+        if !captured { onMove?(.pointer(point)) }
         for message in WirePointer.scroll(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
                                           precise: event.hasPreciseScrollingDeltas,
                                           phase: event.phase, momentum: event.momentumPhase) { onInput?(message) }

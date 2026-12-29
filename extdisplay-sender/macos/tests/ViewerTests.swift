@@ -23,6 +23,7 @@ enum ViewerTests {
 
     static func main() {
         sizeTests()
+        screenScaleTests()
         limitTests()
         pacingTests()
         messageTests()
@@ -60,6 +61,86 @@ enum ViewerTests {
                                      ("8192", "8192", "too many pixels"), ("12a", "768", "text")] {
             check(throwing { _ = try StreamSize(typed: width, height) }, "refuses \(why) instead of changing it")
         }
+    }
+
+    static func screenScaleTests() {
+        let native = DisplayModeSample.nativeFlag, stretched = DisplayModeSample.stretchedFlag
+        // 4K 3840x2160 monitor running macOS "3008x1692" scaled HiDPI (6016x3384 2x backing buffer).
+        let modes4k = [
+            DisplayModeSample(pointsWidth: 3008, pointsHeight: 1692, pixelWidth: 6016, pixelHeight: 3384, ioFlags: 0),
+            DisplayModeSample(pointsWidth: 1920, pointsHeight: 1080, pixelWidth: 3840, pixelHeight: 2160, ioFlags: native),
+            DisplayModeSample(pointsWidth: 3840, pointsHeight: 2160, pixelWidth: 3840, pixelHeight: 2160, ioFlags: native),
+            DisplayModeSample(pointsWidth: 1600, pointsHeight: 1200, pixelWidth: 3200, pixelHeight: 2400, ioFlags: native | stretched),
+        ]
+        let s4k = ScreenScale.resolve(framePoints: CGSize(width: 3008, height: 1692), backingScale: 2, modes: modes4k)
+        check(s4k.capped && s4k.panelPixels == PixelSize(width: 3840, height: 2160) && abs(s4k.factor - 3840.0 / 3008.0) < 1e-9,
+              "caps a 4K panel at 3008x1692 HiDPI to its 3840x2160 physical density (~1.277x) instead of 2x backing")
+        let winPx = s4k.pixels(for: CGSize(width: 2048, height: 1332))
+        check(StreamSize(fitting: Int(winPx.width), Int(winPx.height)) == StreamSize(fitting: 2614, 1700),
+              "a 2048x1332 window on 4K@3008x1692 requests 2614x1700 instead of 4096x2664")
+        let fullPx = s4k.pixels(for: CGSize(width: 3008, height: 1692))
+        check(StreamSize(fitting: Int(fullPx.width), Int(fullPx.height)) == StreamSize(fitting: 3840, 2160),
+              "full screen on 4K@3008x1692 requests exact 3840x2160")
+
+        // Same 4K panel in explicit 1x low-res 1920x1080 never upscales past backingScale = 1.
+        let s1x = ScreenScale.resolve(framePoints: CGSize(width: 1920, height: 1080), backingScale: 1, modes: modes4k)
+        check(!s1x.capped && s1x.factor == 1, "a 1x mode on a 4K panel stays at 1x")
+
+        // Notched built-in 3024x1964 Retina: default 1512x982 stays exact 2x; More Space 1800x1169 caps to 1.68x.
+        let modesNotch = [
+            DisplayModeSample(pointsWidth: 1512, pointsHeight: 982, pixelWidth: 3024, pixelHeight: 1964, ioFlags: native),
+            DisplayModeSample(pointsWidth: 1512, pointsHeight: 945, pixelWidth: 3024, pixelHeight: 1890, ioFlags: native),
+            DisplayModeSample(pointsWidth: 1800, pointsHeight: 1169, pixelWidth: 3600, pixelHeight: 2338, ioFlags: 0),
+        ]
+        let sBuiltIn = ScreenScale.resolve(framePoints: CGSize(width: 1512, height: 982), backingScale: 2, modes: modesNotch)
+        check(!sBuiltIn.capped && sBuiltIn.factor == 2 && sBuiltIn.panelPixels == PixelSize(width: 3024, height: 1964),
+              "built-in notched Retina at default resolution stays exact 2x")
+        let sSafe = sBuiltIn.pixels(for: CGSize(width: 1512, height: 945))
+        check(sSafe == CGSize(width: 3024, height: 1890), "and below-camera full screen asks for 3024x1890")
+        let sMore = ScreenScale.resolve(framePoints: CGSize(width: 1800, height: 1169), backingScale: 2, modes: modesNotch)
+        check(sMore.capped && abs(sMore.factor - 3024.0 / 1800.0) < 1e-3,
+              "built-in Retina in More Space caps to its 3024x1964 physical panel")
+
+        // Rotated 90 degrees: works whether CoreGraphics reports unrotated or pre-rotated mode dimensions.
+        let sRotUnrotated = ScreenScale.resolve(framePoints: CGSize(width: 1692, height: 3008), backingScale: 2,
+                                                modes: modes4k, rotationDegrees: 90)
+        let modes4kRotated = [DisplayModeSample(pointsWidth: 1080, pointsHeight: 1920, pixelWidth: 2160, pixelHeight: 3840, ioFlags: native)]
+        let sRotPre = ScreenScale.resolve(framePoints: CGSize(width: 1692, height: 3008), backingScale: 2,
+                                          modes: modes4kRotated, rotationDegrees: 270)
+        check(sRotUnrotated.capped && sRotUnrotated.panelPixels == PixelSize(width: 2160, height: 3840)
+              && abs(sRotUnrotated.factor - 2160.0 / 1692.0) < 1e-9 && sRotPre == sRotUnrotated,
+              "rotated 90/270 displays handle both unrotated and pre-rotated mode lists without double-swapping")
+
+        // Missing or ambiguous native flags fall back cleanly to backingScale.
+        let noNative = ScreenScale.resolve(framePoints: CGSize(width: 3008, height: 1692), backingScale: 2,
+                                           modes: [DisplayModeSample(pointsWidth: 3008, pointsHeight: 1692, pixelWidth: 6016, pixelHeight: 3384, ioFlags: 0)])
+        let ambiguous = ScreenScale.resolve(framePoints: CGSize(width: 3008, height: 1692), backingScale: 2, modes: [
+            DisplayModeSample(pointsWidth: 1920, pointsHeight: 1080, pixelWidth: 3840, pixelHeight: 2160, ioFlags: native),
+            DisplayModeSample(pointsWidth: 1280, pointsHeight: 1440, pixelWidth: 2560, pixelHeight: 2880, ioFlags: native),
+        ])
+        check(!noNative.capped && noNative.factor == 2 && noNative.panelPixels == nil
+              && !ambiguous.capped && ambiguous.factor == 2 && ambiguous.panelPixels == nil,
+              "missing or ambiguous native modes fall back safely to backingScale")
+
+        // Round-trip stability: contentPoints(for:) always maps back to the exact even StreamSize without shrink loops.
+        var roundTripOK = true
+        for scale in [s4k, sMore, sBuiltIn, s1x] {
+            for w in stride(from: 640, through: 2620, by: 2) {
+                let target = StreamSize(fitting: w, 1000)
+                let pts = scale.contentPoints(for: target)
+                let back = scale.pixels(for: pts)
+                if StreamSize(fitting: Int(back.width), Int(back.height)) != target { roundTripOK = false; break }
+            }
+        }
+        check(roundTripOK, "contentPoints(for:) round-trips every even target size without wobbling or shrinking")
+
+        // Pointer normalization stays exact in capped physical drawable coordinates.
+        let drawn = StreamSize(fitting: 2614, 1700).shown(in: s4k.pixels(for: CGSize(width: 2048, height: 1332)), limit: nil)
+        let shownPts = s4k.points(for: drawn)
+        let midPt = s4k.pixelPoint(for: CGPoint(x: shownPts.width / 2, y: shownPts.height / 4))
+        let norm = WirePointer.normalized(midPt, in: drawn, clamped: false)
+        check(norm != nil && abs(norm!.x - 0.5) < 1e-9 && abs(norm!.y - 0.25) < 1e-9,
+              "pointer coordinates map accurately across capped physical scale")
     }
 
     // What the other computer's GPU encodes at most, and what becomes of a window and a full screen with more pixels.
