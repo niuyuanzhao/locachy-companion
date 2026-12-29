@@ -42,6 +42,7 @@ final class ViewSession {
     private var pacer = RequestPacer()
     private var movements = Movements()
     private var gamepad: ViewerGamepad? // Main thread, only after welcome agrees.
+    private var pointerLockNegotiated = false
     private var visible = false
     private var activity: (options: ProcessInfo.ActivityOptions, token: NSObjectProtocol)?
     private(set) var state = ViewState.connecting
@@ -148,6 +149,7 @@ final class ViewSession {
     private func attach(_ window: ViewerWindow) {
         Self.open[hostID] = self
         self.window = window
+        window.setRemotePointerLocked(false)
         window.soundFailure = nil // Of the session before.
         let surface = window.surface, unseen = !window.appeared
         stream.async { (self.surface, self.unseen) = (surface, unseen) }
@@ -340,6 +342,11 @@ final class ViewSession {
             case "capsLockState":
                 let on = try Wire.boolean(object, Wire.capsLockStateField)
                 DispatchQueue.main.async { self.window?.setCapsLock(on) }
+            case "pointerLock":
+                guard let message = try PointerLock(object) else { break }
+                DispatchQueue.main.async {
+                    if self.pointerLockNegotiated { self.window?.setRemotePointerLocked(message.locked) }
+                }
             case "gamepadRumble":
                 DispatchQueue.main.async {
                     guard let gamepad = self.gamepad else { return } // Not negotiated or already ended.
@@ -362,12 +369,15 @@ final class ViewSession {
     }
 
     private func agreed(_ profile: ViewerProfile) {
+        if case .ended = state { return }
         pacer.negotiated = profile.displayConfig
         pacer.keep(within: profile.limit)
         window?.limit = profile.limit
         window?.capsLockNegotiated = profile.input.contains("capsLock")
-        window?.setMotionNegotiated(profile.input.contains("motion"))
-        if case .ended = state { return }
+        let motion = profile.input.contains("motion")
+        pointerLockNegotiated = motion && profile.input.contains("pointerLock")
+        if !pointerLockNegotiated { window?.setRemotePointerLocked(false) }
+        window?.setMotionNegotiated(motion)
         if let window, profile.input.contains("gamepad") {
             guard gamepad == nil else { return }
             let gamepad = ViewerGamepad(send: transport.sendObject, offer: transport.sendDroppable,
@@ -406,6 +416,7 @@ final class ViewSession {
         awaitsNext = !(conclusive || byPerson || authFailed)
         let text = ViewRefusal(endReason: reason)?.words(name) ?? (awaitsNext ? unavailable?.words(name) : nil) ?? reason
         detachGamepad()
+        pointerLockNegotiated = false
         window?.endInput()
         transport.stop(reason)
         // Before the window can go to the next session: frames still being decoded find no surface.

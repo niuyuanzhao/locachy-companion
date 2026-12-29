@@ -28,6 +28,7 @@ enum ViewerTests {
         limitTests()
         pacingTests()
         messageTests()
+        pointerLockTests()
         accessUnitTests()
         ledgerTests()
         glassTests()
@@ -35,6 +36,7 @@ enum ViewerTests {
         soundTests()
         keyTests()
         pointerTests()
+        pointerCaptureTests()
         movementTests()
         gamepadTests()
         gamepadQueueTests()
@@ -282,7 +284,7 @@ enum ViewerTests {
             let caps = decoded["videoCaps"] as? [[String: Any]] ?? []
             check(caps.compactMap { $0["codec"] as? String } == ["hevc444", "h264"] && caps.allSatisfy { $0["maxFrameRate"] as? Int == 120 },
                   "hello offers exactly the codecs this Mac decodes")
-            check(Set(decoded["input"] as? [String] ?? []) == Set(Wire.capabilities + ["capsLock", "screenState", "motion", "gamepad"]),
+            check(Set(decoded["input"] as? [String] ?? []) == Set(Wire.capabilities + ["capsLock", "screenState", "motion", "gamepad", "pointerLock"]),
                   "hello offers every input name of a view")
             check(decoded["audio"] as? [String] == ["pcm-s16le-48000-2"], "hello asks for the sound in the one format it plays")
             check(try Panel(hello: decoded).frameAck, "the hello is one a display would send")
@@ -295,11 +297,19 @@ enum ViewerTests {
 
         do {
             let profile = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "displayConfig": true,
-                                                      "input": Wire.capabilities + ["motion", "gamepad"]])
+                                                      "input": Wire.capabilities + ["motion", "gamepad", "pointerLock"]])
             check(profile.displayConfig && profile.input.contains("motion") && !profile.input.contains("capsLock"),
                   "welcome tells what both ends have")
             let older = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities])
             check(profile.input.contains("gamepad") && !older.input.contains("gamepad"), "gamepad is only negotiated in welcome")
+            check(profile.input.contains("pointerLock") && !older.input.contains("pointerLock"), "welcome can agree to pointer lock")
+            let motionOnly = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true,
+                                                         "input": Wire.capabilities + ["motion"]])
+            let lockOnly = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true,
+                                                       "input": Wire.capabilities + ["pointerLock"]])
+            check(motionOnly.input.contains("motion") && !motionOnly.input.contains("pointerLock")
+                  && lockOnly.input.contains("pointerLock") && !lockOnly.input.contains("motion"),
+                  "welcome does not infer either pointer capability from the other")
             check(!older.displayConfig, "displayConfig is off without its field")
             let heard = try ViewerProfile(welcome: ["type": "welcome", "locachy": 1, "extended": true, "input": Wire.capabilities,
                                                     "audio": "pcm-s16le-48000-2"])
@@ -342,6 +352,28 @@ enum ViewerTests {
         } catch { check(false, "streamConfig: \(error)") }
         for (field, value) in [("codec", "av1"), ("width", 1921), ("height", 0), ("framesPerSecond", 241)] as [(String, Any)] {
             check(throwing { _ = try StreamConfig(stream.merging([field: value]) { $1 }) }, "refuses streamConfig with \(field) \(value)")
+        }
+    }
+
+    static func pointerLockTests() {
+        func parse(_ json: String) throws -> PointerLock? {
+            try PointerLock(Wire.object(Data(json.utf8)))
+        }
+        do {
+            check(try parse(#"{"type":"pointerLock","locked":true}"#)?.locked == true, "pointerLock reads a lock")
+            check(try parse(#"{"type":"pointerLock","locked":false}"#)?.locked == false, "pointerLock reads an unlock")
+            check(try parse(#"{"type":"screenState","locked":0,"extra":true}"#) == nil, "pointerLock ignores other message types")
+        } catch { check(false, "pointerLock: \(error)") }
+        for json in [
+            #"{"type":"pointerLock"}"#,
+            #"{"type":"pointerLock","on":true}"#,
+            #"{"type":"pointerLock","locked":true,"extra":0}"#,
+            #"{"type":"pointerLock","locked":0}"#,
+            #"{"type":"pointerLock","locked":1}"#,
+            #"{"type":"pointerLock","locked":"true"}"#,
+            #"{"type":"pointerLock","locked":null}"#
+        ] {
+            check(throwing { _ = try parse(json) }, "pointerLock refuses \(json)")
         }
     }
 
@@ -739,6 +771,109 @@ enum ViewerTests {
         check(scroll(0, 0, .ended) == [[0, 0, 3, 2]] && scroll(0, 0, .cancelled) == [[0, 0, 4, 2]], "and ends or is cancelled the same way")
         check(scroll(0, 9, [], momentum: .changed).isEmpty, "momentum stays here")
         check(scroll(0, 0.25, []) == [[0, 0.25, 0, 3]], "a precise wheel without a gesture is continuous")
+    }
+
+    static func pointerCaptureTests() {
+        var state = PointerCaptureState()
+        check(!state.captured && !state.remoteLocked && !state.suppressed && !state.canToggle,
+              "a new view neither captures nor remembers a lock")
+        state.setPointerInside(true)
+        state.setRemoteLocked(true)
+        state.setTakesInput(true)
+        state.toggleManual()
+        check(!state.captured && !state.canToggle, "no capture without negotiated motion")
+        state.setCanCapture(true)
+        check(state.mode == .automatic, "negotiated motion enables an eligible remote lock")
+
+        state.setPointerInside(false)
+        check(state.captured, "leaving the tracked area does not break active capture")
+        state.setRemoteLocked(false)
+        check(!state.captured && !state.suppressed, "remote unlock releases automatic capture")
+        state.setRemoteLocked(true)
+        check(!state.captured && state.canToggle, "a lock cannot capture over the title bar or beside the picture")
+        state.setPointerInside(true)
+        check(state.mode == .automatic, "entering the picture with a pending lock captures the pointer")
+
+        state.setTakesInput(false)
+        state.toggleManual()
+        check(!state.captured && !state.canToggle && state.remoteLocked && !state.suppressed,
+              "Cmd-Tab, a sheet or an overlay releases capture without suppressing the lock")
+        state.setPointerInside(false)
+        state.setTakesInput(true)
+        check(!state.captured, "returning with the pointer over the title bar does not capture")
+        state.setPointerInside(true)
+        state.setTakesInput(false)
+        state.setTakesInput(true)
+        check(state.mode == .automatic, "returning to the focused picture resumes automatic capture")
+
+        state.setLiveResize(true)
+        state.toggleManual()
+        state.setPointerInside(true)
+        check(!state.captured && !state.canToggle && state.remoteLocked && !state.suppressed,
+              "live resize releases capture and blocks recapture during the drag")
+        state.setLiveResize(false)
+        check(state.mode == .automatic, "ending live resize over the picture restores capture")
+
+        state.toggleManual()
+        check(!state.captured && state.suppressed, "the shortcut suppresses the current lock")
+        state.setRemoteLocked(true)
+        state.setPointerInside(false)
+        state.setPointerInside(true)
+        state.setTakesInput(false)
+        state.setTakesInput(true)
+        state.setLiveResize(true)
+        state.setLiveResize(false)
+        check(!state.captured && state.suppressed, "duplicate lock, pointer entry, focus and resize preserve suppression")
+        state.setRemoteLocked(false)
+        check(!state.captured && !state.suppressed, "unlock clears suppression")
+        state.setRemoteLocked(true)
+        check(state.mode == .automatic, "the next lock can capture again")
+        state.toggleManual()
+        state.setPointerInside(false)
+        state.toggleManual()
+        check(state.mode == .automatic && !state.suppressed, "the shortcut can recapture during the same lock even from outside")
+        state.setRemoteLocked(false)
+        check(!state.captured, "manually resuming a lock still releases on unlock")
+
+        state.toggleManual()
+        check(state.mode == .manual, "the shortcut captures manually outside the picture when there is no lock")
+        state.toggleManual()
+        check(!state.captured && !state.suppressed, "releasing with no lock does not suppress the next lock")
+        state.toggleManual()
+        state.setRemoteLocked(true)
+        state.setRemoteLocked(false)
+        check(state.mode == .manual, "a lock and unlock leave pre-existing manual capture intact")
+        state.setTakesInput(false)
+        state.setTakesInput(true)
+        check(!state.captured, "manual capture releases on focus loss and does not resume by itself")
+        state.toggleManual()
+        state.setLiveResize(true)
+        state.setLiveResize(false)
+        check(!state.captured, "manual capture also releases on live resize")
+
+        state.setPointerInside(true)
+        state.setRemoteLocked(true)
+        state.setCanCapture(false)
+        check(!state.captured && !state.canToggle && state.remoteLocked, "losing motion support releases capture")
+        state.setCanCapture(true)
+        check(state.mode == .automatic, "restoring motion support can re-engage a lock")
+        state.toggleManual()
+        state.setCanCapture(false)
+        check(!state.suppressed, "losing motion support clears suppression as well")
+        state.setCanCapture(true)
+        state.endSession()
+        check(!state.captured && !state.remoteLocked && !state.suppressed, "ending an active session clears the lock and capture")
+        state.setRemoteLocked(true)
+        state.toggleManual()
+        state.endSession()
+        state.setPointerInside(true)
+        check(!state.captured && !state.remoteLocked && !state.suppressed, "an ended session leaves no lock or suppression for the next one")
+        state.setRemoteLocked(true)
+        check(state.mode == .automatic, "a new session can capture on its first lock")
+        state.setRemoteLocked(false)
+        state.toggleManual()
+        state.endSession()
+        check(!state.captured, "session end also releases manual capture")
     }
 
     // A connection that takes `room` movements and always takes everything else.

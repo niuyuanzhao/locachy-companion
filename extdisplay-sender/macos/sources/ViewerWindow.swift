@@ -35,14 +35,17 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
     private var cachedScaleKey: String?
     private var loggedScaleKey: String?
 
+    private lazy var captureMenuItem: NSMenuItem = {
+        let item = NSMenuItem(title: "Capture Pointer", action: #selector(toggleCapture(_:)), keyEquivalent: "c")
+        item.keyEquivalentModifierMask = [.control, .option, .command]
+        return item
+    }()
     private lazy var viewMenu: NSMenuItem = {
         let menu = NSMenu(title: "View")
-        let capture = NSMenuItem(title: "Capture Pointer", action: #selector(toggleCapture(_:)), keyEquivalent: "c")
-        capture.keyEquivalentModifierMask = [.control, .option, .command]
         let full = NSMenuItem(title: "Enter Full Screen", action: #selector(NSWindow.toggleFullScreen(_:)), keyEquivalent: "f")
         full.keyEquivalentModifierMask = [.control, .command]
         let size = NSMenuItem(title: "Size…", action: #selector(chooseSize(_:)), keyEquivalent: "")
-        for item in [capture, full, size] { item.target = self; menu.addItem(item) }
+        for item in [captureMenuItem, full, size] { item.target = self; menu.addItem(item) }
         let item = NSMenuItem(title: "View", action: nil, keyEquivalent: "")
         item.submenu = menu
         return item
@@ -105,7 +108,10 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         picture.onGeometry = { [weak self] in self?.geometryChanged() }
         picture.onMove = { [weak self] in self?.onMove?($0) }
         picture.onInput = { [weak self] in self?.onInput?($0) }
-        picture.onCapture = { [weak self] _ in self?.setTitle() }
+        picture.onCapture = { [weak self] captured in
+            self?.captureMenuItem.title = captured ? "Release Pointer" : "Capture Pointer"
+            self?.setTitle()
+        }
     }
 
     private func observe() {
@@ -113,7 +119,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         // AppKit withholds from views while Command is down.
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] event in
             guard let self, event.window === self, self.takesInput else { return event }
-            if event.type == .keyDown, self.viewMenu.submenu?.performKeyEquivalent(with: event) == true {
+            if event.type == .keyDown, !event.isARepeat, self.viewMenu.submenu?.performKeyEquivalent(with: event) == true {
                 self.picture.releaseAll() // The combination's modifiers were already sent.
                 return nil
             }
@@ -188,9 +194,14 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         get { picture.keys.capsLockNegotiated }
         set { picture.keys.capsLockNegotiated = newValue }
     }
-    func setMotionNegotiated(_ on: Bool) { picture.canCapture = on }
+    func setMotionNegotiated(_ on: Bool) { picture.setCanCapture(on) }
     func setCapsLock(_ on: Bool) { picture.setCapsLock(on) }
-    func endInput() { picture.endInput() }
+    func setRemotePointerLocked(_ locked: Bool) { picture.setRemotePointerLocked(locked) }
+    func endInput() {
+        picture.takesInput = false
+        focusChanged()
+        picture.endInput()
+    }
 
     var request: DisplayRequest {
         let pixels = picture.pixelSize
@@ -356,9 +367,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
-        case #selector(toggleCapture(_:)):
-            item.title = picture.captured ? "Release Pointer" : "Capture Pointer"
-            return picture.captured || (takesInput && picture.canCapture)
+        case #selector(toggleCapture(_:)): return picture.canToggleCapture
         case #selector(NSWindow.toggleFullScreen(_:)):
             item.title = inFullScreen ? "Exit Full Screen" : "Enter Full Screen"
             return true
@@ -367,7 +376,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         }
     }
 
-    @objc private func toggleCapture(_ sender: Any?) { picture.captured ? picture.release() : picture.capture() }
+    @objc private func toggleCapture(_ sender: Any?) { picture.toggleCapture() }
     @objc private func connectAgain(_ sender: Any?) { onConnectAgain?() }
 
     private func setTitle() {
@@ -386,6 +395,7 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     private func focusChanged() {
         let on = takesInput
+        picture.setWindowActive(on)
         guard on != lastTakesInput else { return }
         lastTakesInput = on
         onFocus?(on)
@@ -431,7 +441,11 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) { visibilityChanged() }
     func windowDidChangeScreen(_ notification: Notification) { geometryChanged() }
-    func windowDidEndLiveResize(_ notification: Notification) { geometryChanged() }
+    func windowWillStartLiveResize(_ notification: Notification) { picture.setLiveResize(true) }
+    func windowDidEndLiveResize(_ notification: Notification) {
+        geometryChanged()
+        picture.setLiveResize(false)
+    }
     // Full screen is AppKit's own: the whole screen, on a Mac with a camera
     // housing the part below it, so that no pixel of the stream is behind the
     // camera. What the view really gets is what is asked for.
@@ -478,16 +492,14 @@ final class ViewerWindow: NSWindow, NSWindowDelegate {
         removeMenus()
     }
     private func removeMenus() { for item in [editMenu, viewMenu] { item.menu?.removeItem(item) } }
-    // A sheet takes the keyboard without the window losing its focus. The
-    // will-begin notification can arrive before AppKit sets attachedSheet.
+    // A sheet takes input even if the parent stays key. Will-begin can
+    // arrive before AppKit sets attachedSheet.
     func windowWillBeginSheet(_ notification: Notification) {
-        picture.setSheetOpen(true)
+        picture.sheetOpen = true
         focusChanged()
-        picture.release()
-        picture.releaseAll()
     }
     func windowDidEndSheet(_ notification: Notification) {
-        picture.setSheetOpen(false)
+        picture.sheetOpen = false
         focusChanged()
     }
 
@@ -523,27 +535,25 @@ private final class PictureView: NSView {
     var screenScale = ScreenScale.unscaled(1) { didSet { if screenScale != oldValue { refreshCursor() } } }
     var streamSize: StreamSize? { didSet { refreshCursor() } }
     var limit: StreamLimit? { didSet { refreshCursor() } }
+    // Whether the window shows a picture; the capture state tracks actual input focus.
     var takesInput = false {
         didSet {
-            guard takesInput != oldValue else { return }
-            if takesInput {
-                // It may have been pressed while there was no picture to press it for.
-                shownCapsLock = NSEvent.modifierFlags.contains(.capsLock)
-                if let remoteCapsLock { setCapsLock(remoteCapsLock) }
-            } else { release(); releaseAll() }
-            refreshCursor()
+            guard takesInput, !oldValue else { return }
+            // It may have been pressed while there was no picture to press it for.
+            shownCapsLock = NSEvent.modifierFlags.contains(.capsLock)
+            if let remoteCapsLock { setCapsLock(remoteCapsLock) }
         }
     }
-    var canCapture = false
-    private(set) var captured = false
+    private var captureState = PointerCaptureState()
+    var captured: Bool { captureState.captured }
+    var canToggleCapture: Bool { captureState.canToggle }
     var keys = WireKeys()
     var text = KeyText.current()
 
     private var buttons = Set<Int>()
     private var position = CGPoint(x: 0.5, y: 0.5) // The last one sent, 0..1.
-    private var pointerInside = false
     private var cursorHidden = false
-    private(set) var sheetOpen = false
+    var sheetOpen = false
     // Caps Lock: the other end's state, and this Mac's light, which follows it while the window has the focus.
     private let capsLock = SystemCapsLockAuthority()
     private var remoteCapsLock: Bool?
@@ -589,26 +599,21 @@ private final class PictureView: NSView {
     // The stream draws its own pointer. Hiding the macOS cursor natively avoids
     // a custom cursor image, which can force full-screen Metal layers out of Direct-to-Display.
     private func updateCursorHidden() {
-        let want = captured || (takesInput && !sheetOpen && window?.isKeyWindow == true && pointerInside)
+        let want = captured || (captureState.takesInput && !captureState.liveResize && captureState.pointerInside)
         guard want != cursorHidden else { return }
         cursorHidden = want
         if want { NSCursor.hide() } else { NSCursor.unhide() }
     }
 
-    func setSheetOpen(_ open: Bool) {
-        sheetOpen = open
-        refreshCursor()
+    private func isPointerOverPicture(_ windowPoint: NSPoint? = nil) -> Bool {
+        guard streamSize != nil, let window else { return false }
+        let point = convert(windowPoint ?? window.mouseLocationOutsideOfEventStream, from: nil)
+        return shown.contains(point)
     }
 
     func refreshCursor(windowPoint: NSPoint? = nil) {
-        guard takesInput, !sheetOpen, streamSize != nil, let window, window.isKeyWindow else {
-            pointerInside = false
-            updateCursorHidden()
-            return
-        }
-        let point = convert(windowPoint ?? window.mouseLocationOutsideOfEventStream, from: nil)
-        pointerInside = bounds.contains(point) && shown.contains(point)
-        updateCursorHidden()
+        let inside = isPointerOverPicture(windowPoint)
+        updateCapture { $0.setPointerInside(inside) }
     }
 
     override func mouseEntered(with event: NSEvent) {
@@ -616,8 +621,7 @@ private final class PictureView: NSView {
     }
 
     override func mouseExited(with event: NSEvent) {
-        pointerInside = false
-        updateCursorHidden()
+        updateCapture { $0.setPointerInside(false) }
     }
 
     // The picture on the screen, in drawable pixels, as ViewerSurface draws it.
@@ -631,7 +635,7 @@ private final class PictureView: NSView {
 
     // Nil outside the picture, except while a button that went down in it is held.
     private func track(_ event: NSEvent) -> CGPoint? {
-        guard takesInput, streamSize != nil else { return nil }
+        guard captureState.takesInput, streamSize != nil else { return nil }
         if captured { return position }
         let point = convert(event.locationInWindow, from: nil)
         let pixel = screenScale.pixelPoint(for: CGPoint(x: point.x, y: bounds.height - point.y))
@@ -672,35 +676,58 @@ private final class PictureView: NSView {
     override func otherMouseDown(with event: NSEvent) { button(event, down: true) }
     override func otherMouseUp(with event: NSEvent) { button(event, down: false) }
     override func scrollWheel(with event: NSEvent) {
-        guard window?.isKeyWindow == true, let point = track(event) else { return }
+        guard let point = track(event) else { return }
         if !captured { onMove?(.pointer(point)) }
         for message in WirePointer.scroll(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY,
                                           precise: event.hasPreciseScrollingDeltas,
                                           phase: event.phase, momentum: event.momentumPhase) { onInput?(message) }
     }
 
-    // For games: the pointer stays where it is and only its movement is sent.
-    func capture() {
-        guard canCapture, takesInput, !captured, let window else { return }
-        // It was over the menu: put it over the picture, where its clicks belong.
-        let centre = window.convertPoint(toScreen: convert(NSPoint(x: shown.midX, y: shown.midY), to: nil))
-        // Quartz counts down from the top of the first screen.
-        CGWarpMouseCursorPosition(CGPoint(x: centre.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - centre.y))
-        CGAssociateMouseAndMouseCursorPosition(0)
-        // A merged event carries the unaccelerated movement of its last part only.
-        NSEvent.isMouseCoalescingEnabled = false
-        captured = true
-        updateCursorHidden()
-        onCapture?(true)
+    func setCanCapture(_ on: Bool) {
+        updateCapture(checkPointer: on) { $0.setCanCapture(on) }
     }
 
-    func release() {
-        guard captured else { return }
-        captured = false
-        CGAssociateMouseAndMouseCursorPosition(1)
-        NSEvent.isMouseCoalescingEnabled = true
-        refreshCursor()
-        onCapture?(false)
+    func setRemotePointerLocked(_ locked: Bool) {
+        guard locked != captureState.remoteLocked else { return }
+        updateCapture(checkPointer: locked) { $0.setRemoteLocked(locked) }
+    }
+
+    func setLiveResize(_ on: Bool) {
+        updateCapture(checkPointer: !on) { $0.setLiveResize(on) }
+    }
+
+    func setWindowActive(_ on: Bool) {
+        updateCapture(checkPointer: on) { $0.setTakesInput(on) }
+        if !on { releaseAll() }
+    }
+
+    func toggleCapture() { updateCapture { $0.toggleManual() } }
+
+    // Only a change in capture applies global cursor effects. Sample before
+    // enabling a gate so stale coordinates cannot trap someone in the title bar.
+    private func updateCapture(checkPointer: Bool = false, _ change: (inout PointerCaptureState) -> Void) {
+        let wasCaptured = captured
+        if checkPointer {
+            let inside = isPointerOverPicture()
+            captureState.setPointerInside(inside)
+        }
+        change(&captureState)
+        let changed = captured != wasCaptured
+        if changed {
+            if captured, let window {
+                // Manual capture can start over the menu; put the pointer over the picture.
+                let centre = window.convertPoint(toScreen: convert(NSPoint(x: shown.midX, y: shown.midY), to: nil))
+                // Quartz counts down from the top of the first screen.
+                CGWarpMouseCursorPosition(CGPoint(x: centre.x, y: (NSScreen.screens.first?.frame.maxY ?? 0) - centre.y))
+            }
+            CGAssociateMouseAndMouseCursorPosition(captured ? 0 : 1)
+            // A merged event carries the unaccelerated movement of its last part only.
+            NSEvent.isMouseCoalescingEnabled = !captured
+            let inside = isPointerOverPicture()
+            captureState.setPointerInside(inside)
+        }
+        updateCursorHidden()
+        if changed { onCapture?(captured) }
     }
 
     // MARK: - Keyboard
@@ -742,12 +769,7 @@ private final class PictureView: NSView {
             shownCapsLock = NSEvent.modifierFlags.contains(.capsLock)
             ownCapsLock = shownCapsLock
             if let remoteCapsLock { setCapsLock(remoteCapsLock) }
-            refreshCursor()
         } else {
-            release()
-            releaseAll()
-            pointerInside = false
-            updateCursorHidden()
             returnCapsLock()
             ownCapsLock = nil
         }
@@ -756,10 +778,10 @@ private final class PictureView: NSView {
     // The view has ended, also because the app quits: the window may keep the
     // focus, but this Mac's light is its own again.
     func endInput() {
-        release()
-        releaseAll()
-        pointerInside = false
-        updateCursorHidden()
+        updateCapture {
+            $0.endSession()
+            $0.setCanCapture(false)
+        }
         returnCapsLock()
         remoteCapsLock = nil
     }

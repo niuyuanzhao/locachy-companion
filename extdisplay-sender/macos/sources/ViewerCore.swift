@@ -345,6 +345,87 @@ struct StreamConfig: Equatable {
     }
 }
 
+struct PointerLock {
+    let locked: Bool
+
+    init?(_ object: [String: Any]) throws {
+        guard object["type"] as? String == "pointerLock" else { return nil }
+        guard object.count == 2 else {
+            throw SenderError("Invalid pointerLock message: expected type and locked")
+        }
+        locked = try Wire.boolean(object, "locked")
+    }
+}
+
+// Only a user-initiated release suppresses capture for the rest of a lock.
+struct PointerCaptureState {
+    enum Mode: Equatable { case none, automatic, manual }
+
+    private(set) var canCapture = false
+    private(set) var takesInput = false
+    private(set) var pointerInside = false
+    private(set) var liveResize = false
+    private(set) var remoteLocked = false
+    private(set) var mode = Mode.none
+    private(set) var suppressed = false
+
+    var captured: Bool { mode != .none }
+    var canToggle: Bool { captured || captureAvailable }
+    private var captureAvailable: Bool { canCapture && takesInput && !liveResize }
+
+    mutating func setRemoteLocked(_ locked: Bool) {
+        guard locked != remoteLocked else { return }
+        remoteLocked = locked
+        suppressed = false
+        reconcile()
+    }
+
+    mutating func toggleManual() {
+        if captured {
+            mode = .none
+            suppressed = remoteLocked
+        } else if captureAvailable {
+            suppressed = false
+            mode = remoteLocked ? .automatic : .manual
+        }
+    }
+
+    mutating func setTakesInput(_ on: Bool) {
+        takesInput = on
+        reconcile()
+    }
+
+    mutating func setLiveResize(_ on: Bool) {
+        liveResize = on
+        reconcile()
+    }
+
+    mutating func setPointerInside(_ on: Bool) {
+        pointerInside = on
+        if on { reconcile() }
+    }
+
+    mutating func setCanCapture(_ on: Bool) {
+        canCapture = on
+        if !on { suppressed = false }
+        reconcile()
+    }
+
+    mutating func endSession() {
+        remoteLocked = false
+        suppressed = false
+        mode = .none
+    }
+
+    private mutating func reconcile() {
+        if !captureAvailable || (mode == .automatic && !remoteLocked) {
+            mode = .none
+        } else if mode == .none && pointerInside && remoteLocked && !suppressed {
+            mode = .automatic
+        }
+    }
+}
+
 // Gamepad snapshots use Linux evdev directions: right and down are positive.
 struct GamepadState: Equatable {
     static let maxControllers = 4
@@ -456,7 +537,7 @@ struct GamepadQueue {
 
 // The messages both ends agree on before the first picture, and what they agreed.
 struct ViewerProfile: Equatable {
-    static let optionalInput = ["capsLock", "screenState", "motion", "gamepad"]
+    static let optionalInput = ["capsLock", "screenState", "motion", "gamepad", "pointerLock"]
 
     let input: Set<String>
     let displayConfig: Bool
