@@ -64,7 +64,7 @@ Pairing is the same for Extended display and send mode, and a receiver paired in
 
 ## Update LOCachy Computers from the Mac
 
-On LOCachy, turn on **Allow paired computers to run updates** and grant this Mac permission under **Computers allowed to update** in the update settings. Pairing alone does not grant permission. The Mac opens update control only for paired computers that advertise it. It does not poll for progress or need screen permissions to run updates.
+On LOCachy, turn on **Allow paired computers to run updates** in **Settings → Software & Updates → Software Update**. Once enabled, any paired Mac connects to update control while Extended display or Send screen is open (one-time cable codes are never allowed). Progress is pushed by LOCachy without polling or screen permissions.
 
 Select a computer in the connection window or open its menu-bar submenu. **Update** checks for updates and installs what is available; **Check for Updates** in the submenu only checks, and **Restart Connection** reloads Extended Display in place. **Update All** (or **Update All Hosts** in the menu) starts updates on each ready computer when at least two are available. The **Update** column shows progress, whether you can cancel or reconnect to apply a newly updated Extended Display, or whether the host is waiting to restart when idle (hover over the status for details). Reloading Extended Display briefly disconnects its screens and reconnects them automatically without unlocking the host or changing its mode.
 

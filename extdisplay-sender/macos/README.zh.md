@@ -64,7 +64,7 @@ Bonjour 的 TXT 记录改用 `pv=4`。发送端用随机值 `n` 和 `t0`–`t2` 
 
 ## 从 Mac 更新 LOCachy 电脑
 
-在 LOCachy 的更新设置里，打开 **Allow paired computers to run updates**（允许已配对的电脑运行更新），再到 **Computers allowed to update**（可运行更新的电脑）给这台 Mac 授权。仅配对还不能更新。Mac 只向已配对且已开放远程更新的电脑发起连接。进度由 LOCachy 主动发来，更新不需要 Mac 的屏幕录制或辅助功能权限。
+在 LOCachy 的「设置 → 软件与更新 → 软件更新」里打开 **Allow paired computers to run updates**（允许已配对的电脑运行更新）即可。打开后，只要扩展显示或发送屏幕开着，已配对的 Mac 会自动接入更新通道（一次性线缆会话码不允许）。进度由 LOCachy 主动推送，不轮询，也不需要 Mac 的屏幕录制或辅助功能权限。
 
 在连接窗口选中一台电脑，或者打开菜单栏里这台电脑的子菜单。点 **Update** 会检查并安装可用的更新；子菜单里的 **Check for Updates** 只检查不安装，**Restart Connection** 可随时原地快速重启扩展显示。至少有两台电脑可以更新时，点 **Update All**（菜单里是 **Update All Hosts**）就能同时开始。**Update** 一栏会显示进度、是否可以取消或重新连接以启用新版扩展显示，以及主机是否在等待空闲后自动重启（把指针停在更新状态上可查看详情）。原地重载扩展显示时画面会短暂中断后自动恢复，LOCachy 不会解锁或切换模式。
 

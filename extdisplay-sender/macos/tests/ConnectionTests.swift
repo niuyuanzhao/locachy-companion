@@ -167,11 +167,13 @@ enum ConnectionTests {
               "rejects TXT above the record size limit")
         let plain = DiscoveryProfile.parseTXT(txt(required))
         for link in [LinkKind.cable, .lan] {
+            let displayAndUpdate = DiscoveryProfile.parseTXT(txt(required + ["o=du"]), link: link)
             let onlyUpdate = DiscoveryProfile.parseTXT(txt(required + ["o=u"]), link: link)
             let combined = DiscoveryProfile.parseTXT(txt(required + ["o=dsu"]), link: link)
-            check(onlyUpdate?.updates == true && onlyUpdate?.displays == false && onlyUpdate?.sends == false
+            check(displayAndUpdate?.updates == true && displayAndUpdate?.displays == true && displayAndUpdate?.sends == false
+                  && onlyUpdate?.updates == true && onlyUpdate?.displays == false && onlyUpdate?.sends == false
                   && combined?.updates == true && combined?.displays == true && combined?.sends == true && plain?.updates == false,
-                  "reads o=u independently of display and view on \(link.label)")
+                  "reads o=du, o=u and o=dsu cleanly on \(link.label)")
         }
         for field in ["hostid=0123456789abcdef", "paired=1", "extended=1", "t3=\(tagHex)", "extra=1", "flag"] {
             check(plain != nil && DiscoveryProfile.parseTXT(txt(required + [field])) == plain
