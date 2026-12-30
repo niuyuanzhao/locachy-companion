@@ -17,12 +17,13 @@ enum Wire {
     static let maxControl = 32767
     // Receiver-paced video, like RFB pull pacing (RFC 6143 §7.5.3): a receiver
     // whose hello carries "frameAck":true answers every video message with one
-    // {"type":"frameShown"}, in order, once it has presented or dropped it. At
-    // most this many video messages are unacknowledged: one on the wire or
-    // decoding, one queued. EXTDISPLAY_FRAME_WINDOW in extdisplay-protocol.h
-    // is the same contract. In a view the other computer sends: it measures
-    // how many it needs, up to 16, and nothing here counts on a number.
+    // {"type":"frameShown"}, in order, once it has presented or dropped it.
+    // The sender starts at EXTDISPLAY_FRAME_WINDOW (2) and adapts up to
+    // maxFrameWindow (4) from the measured shortest pipeline delay, cutting back
+    // immediately whenever delay grows by more than one frame period (the same
+    // closed-loop rule as extdisplay-sender.c's pace_shown).
     static let frameWindow = 2
+    static let maxFrameWindow = 4
     // EXTDISPLAY_DIM_*, EXTDISPLAY_PIXELS_MAX and EXTDISPLAY_FPS_MAX in extdisplay-protocol.h.
     static let sides = 64...8192
     static let maxPixels = 8192 * 4608
@@ -347,16 +348,38 @@ struct Panel: Equatable {
 // shows its screen in a window. A receiver in send mode takes the cable's
 // session code for nothing but remembering this Mac.
 enum SessionRole: CaseIterable {
-    case display, view, pairing
+    case display, view, pairing, update
 
     // Starts a paired PSK identity: this alone tells the receiver which one is wanted.
-    var identityPrefix: String { self == .view ? "v" : "p" }
+    var identityPrefix: String {
+        switch self {
+        case .display, .pairing: return "p"
+        case .view: return "v"
+        case .update: return "u"
+        }
+    }
     // Names the connection in the reasons it ends with.
     var label: String {
         switch self {
         case .display: return "Display"
         case .view: return "Screen view"
         case .pairing: return "Pairing connection"
+        case .update: return "Update control"
+        }
+    }
+}
+
+enum UpdateRefusal: String, Sendable {
+    case off, scope, busy, closing
+
+    var passesOverOpening: Bool { self == .off || self == .scope }
+
+    var detail: String {
+        switch self {
+        case .off: return "Remote updates are off on this receiver."
+        case .scope: return "This Mac does not have permission to run updates on this receiver."
+        case .busy: return "The receiver is busy; retrying update control."
+        case .closing: return "The receiver closed update control."
         }
     }
 }
@@ -425,8 +448,7 @@ struct PairingResult: Equatable {
     }
 }
 
-// One phase per authenticated connection. A redial always starts at greeting,
-// or at asking for a view.
+// One phase per authenticated connection. A redial begins at its role's lobby.
 enum ReceiverSession: Equatable {
     enum Redial: Equatable {
         case released
@@ -470,14 +492,51 @@ enum ReceiverSession: Equatable {
     // keepalive counts from the first streamConfig.
     case asking(held: Bool)
     case viewing(streaming: Bool)
+    case askingUpdate
+    case updating
     case ended
 
-    init(role: SessionRole) { self = role == .view ? .asking(held: false) : .greeting }
+    init(role: SessionRole) {
+        switch role {
+        case .view: self = .asking(held: false)
+        case .update: self = .askingUpdate
+        case .display, .pairing: self = .greeting
+        }
+    }
+
+    // Kept separate from display and view events: update connections never carry video or input.
+    enum UpdateEvent: Equatable, Sendable {
+        case accepted, state, reloading, refused(UpdateRefusal), ignore
+    }
+
+    mutating func receiveUpdate(_ object: [String: Any]) throws -> UpdateEvent {
+        let type = object["type"] as? String
+        switch (self, type) {
+        case (.askingUpdate, "updating") where object.count == 1:
+            self = .updating
+            return .accepted
+        case (.askingUpdate, "refused"):
+            guard object.count == 2, let refusal = (object["reason"] as? String).flatMap(UpdateRefusal.init(rawValue:)),
+                  refusal != .closing else {
+                throw SenderError("Invalid update refusal: expected off, scope or busy")
+            }
+            self = .ended
+            return .refused(refusal)
+        case (.askingUpdate, "closing"), (.updating, "closing"):
+            guard object.count == 1 else { throw SenderError("Invalid closing message") }
+            self = .ended
+            return .refused(.closing)
+        case (.updating, "state"): return .state
+        case (.updating, "reloading") where object.count == 1: return .reloading
+        case (.ended, _): return .ignore
+        default: throw SenderError("Unexpected update control message: \(type ?? "missing type")")
+        }
+    }
 
     // Carries the session's own messages, beyond the lobby.
     var isActive: Bool {
         switch self {
-        case .active, .viewing: return true
+        case .active, .viewing, .updating: return true
         default: return false
         }
     }
@@ -576,6 +635,8 @@ enum ReceiverSession: Equatable {
             }
             if type == "streamConfig" { self = .viewing(streaming: true) }
             return .viewControl
+        case .askingUpdate, .updating:
+            throw SenderError("Update control requires the update message handler")
         case .ended:
             return .ignore
         }
@@ -614,16 +675,33 @@ enum ReceiverSession: Equatable {
 // while nothing may be encoded (latest wins), and a keyframe request rides
 // with the next picture taken. When the receiver acknowledges frames
 // (Panel.frameAck), video messages admitted but not yet sent (the caller's
-// `inFlight`) and sent but not yet shown stay within Wire.frameWindow;
-// without acknowledgements only the caller's own limits apply. The window
-// also measures itself (FrameStats), only when a frameShown arrives.
+// `inFlight`) and sent but not yet shown stay within `limit`, which adapts
+// closed-loop between Wire.frameWindow and Wire.maxFrameWindow from the path's
+// shortest pipeline delay (mirroring extdisplay-sender.c's pace_shown). Without
+// acknowledgements only the caller's own limits apply. The window also measures
+// itself (FrameStats), only when a frameShown arrives.
 struct FrameWindow<Picture> {
+    private static var pathWindowSeconds: TimeInterval { 10 }
+    private static var pauseCutoffSeconds: TimeInterval { 1 }
+
+    private struct InFlightEntry {
+        let sentAt: TimeInterval
+        let admittedAt: TimeInterval
+    }
+
     let acknowledged: Bool
+    let framePeriod: TimeInterval
+    private(set) var limit: Int = Wire.frameWindow
     // When each unacknowledged video message went to the transport, oldest first.
-    private var sentAt: [TimeInterval] = []
-    var unshown: Int { sentAt.count }
+    private var sentEntries: [InFlightEntry] = []
+    var unshown: Int { sentEntries.count }
     private(set) var waiting: Picture?
     private(set) var keyframeDue = true
+
+    // Two rolling 10 s windows of shortest pipeline residency (admit -> shown).
+    private var shortest0: TimeInterval = 0
+    private var shortest1: TimeInterval = 0
+    private var shortestTurn: TimeInterval = 0
 
     private struct Period {
         let start: TimeInterval
@@ -634,10 +712,13 @@ struct FrameWindow<Picture> {
     private var period: Period?
     private var lastShown: TimeInterval = 0
 
-    init(acknowledged: Bool) { self.acknowledged = acknowledged }
+    init(acknowledged: Bool, fps: Int = 60) {
+        self.acknowledged = acknowledged
+        self.framePeriod = 1.0 / Double(max(1, fps))
+    }
 
     func hasRoom(inFlight: Int) -> Bool {
-        !acknowledged || inFlight + unshown < Wire.frameWindow
+        !acknowledged || inFlight + unshown < limit
     }
 
     // A newly captured picture; `inFlight` as for hasRoom. Returns true when
@@ -660,20 +741,45 @@ struct FrameWindow<Picture> {
     mutating func discardWaiting() { waiting = nil }
     mutating func requestKeyframe() { keyframeDue = true }
 
-    // One video message went to the transport at `now`.
-    mutating func sent(at now: TimeInterval) { if acknowledged { sentAt.append(now) } }
+    // One video message went to the transport at `now` (admitted to encode at `admittedAt`).
+    mutating func sent(at now: TimeInterval, admittedAt: TimeInterval? = nil) {
+        if acknowledged {
+            sentEntries.append(InFlightEntry(sentAt: now, admittedAt: admittedAt ?? now))
+        }
+    }
+
+    private mutating func adaptLimit(at now: TimeInterval, pipelineDelay: TimeInterval) {
+        guard pipelineDelay <= Self.pauseCutoffSeconds else { return }
+        if shortestTurn == 0 || now >= shortestTurn {
+            shortest1 = shortestTurn > 0 ? shortest0 : pipelineDelay
+            shortest0 = pipelineDelay
+            shortestTurn = now + Self.pathWindowSeconds
+        } else if pipelineDelay < shortest0 {
+            shortest0 = pipelineDelay
+        }
+        let shortest = min(shortest0, shortest1)
+        let needed = min(Wire.maxFrameWindow, max(Wire.frameWindow, Int(shortest / framePeriod) + 2))
+        if limit > needed || (limit > Wire.frameWindow && pipelineDelay > shortest + framePeriod) {
+            limit -= 1
+        } else if limit < needed && pipelineDelay <= shortest + framePeriod {
+            limit += 1
+        }
+    }
 
     // One frameShown arrived at `now`; one that matches no sent video message
     // is a protocol error that ends the session. Returns the period's numbers
     // once FrameStats.period has passed since it began, then starts the next.
     @discardableResult
     mutating func shown(at now: TimeInterval) throws -> FrameStats? {
-        guard !sentAt.isEmpty else {
+        guard !sentEntries.isEmpty else {
             throw SenderError(acknowledged
                 ? "Receiver sent more frameShown messages than video frames"
                 : "Receiver sent frameShown although its hello did not offer frameAck")
         }
-        let roundTrip = max(0, now - sentAt.removeFirst())
+        let entry = sentEntries.removeFirst()
+        let roundTrip = max(0, now - entry.sentAt)
+        let pipelineDelay = max(0, now - entry.admittedAt)
+        adaptLimit(at: now, pipelineDelay: pipelineDelay)
         defer { lastShown = now }
         // The first frameShown, or the first after none for a whole period,
         // starts a period, so numbers never span a pause.

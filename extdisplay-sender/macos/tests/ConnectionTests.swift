@@ -22,7 +22,52 @@ enum ConnectionTests {
     static func interface(_ name: String, _ index: UInt32, bridge: Bool = false, ready: Bool = true, carrierActive: Bool = true) -> LinkInterfaces.Interface {
         LinkInterfaces.Interface(name: name, index: index, bridge: bridge, ready: ready, carrierActive: carrierActive)
     }
+    static func updateStateTests() {
+        let fingerprint = String(repeating: "A", count: 40)
+        let trust = "sudo /usr/local/bin/locachy-build --trust-key \(fingerprint)"
+        let provider = "sudo /usr/local/bin/locachy-build --set-provider virtual PACKAGE"
+        let fields: [String: Any] = [
+            "type": "state", "phase": "idle", "summary": "Ready to check for updates", "detail": "",
+            "locked": true, "pendingCount": 0, "canReload": true, "canCancel": false,
+            "stalePrograms": "programA", "restartWhy": "kernel", "kernel": "old new",
+            "method": "reboot", "methodReason": "reason", "blockers": "program:term", "trustCommand": trust,
+            "trustKeys": [["package": "pkg", "fingerprint": fingerprint, "origin": "example", "owner": "Owner"]],
+            "choices": [["capability": "virtual", "spec": "virtual>=2", "options": ["pkg", "other"], "command": provider]]
+        ]
+        func decode(_ fields: [String: Any]) -> UpdateHostState? {
+            try? UpdateHostState.parse(Wire.json(fields))
+        }
+        let state = decode(fields)
+        check(state?.canStartUpdate == true && state?.canReload == true && state?.locked == true
+              && state?.summary == "Ready to check for updates" && state?.blockers == "program:term",
+              "an authorized idle host may check, update, and fast-reload without a cached plan")
+        check(state?.trustCommand == trust && state?.trustKeys.first?.fingerprint == fingerprint
+              && state?.choices.first?.options == ["pkg", "other"] && state?.choices.first?.command == provider,
+              "decodes the complete trust and provider details without modifying host commands")
+        for (phase, canStart) in [("idle", true), ("checking", false), ("queued", false), ("downloading", false),
+                                  ("building", false), ("applying", false), ("trust_needed", false), ("choices_needed", false),
+                                  ("applied_live", true), ("reconnect_to_apply", false), ("restart_needed", true), ("failed", true)] {
+            var changed = fields
+            changed["phase"] = phase
+            check(decode(changed)?.canStartUpdate == canStart, "parses phase \(phase) with the correct update readiness")
+        }
+        for (key, value) in [("type", "status"), ("phase", "unknown"), ("locked", 1), ("pendingCount", true),
+                             ("pendingCount", -1), ("canCancel", NSNull()), ("summary", 3),
+                             ("trustKeys", [["package": "pkg"]]),
+                             ("choices", [["capability": "virtual", "spec": "virtual", "options": [7], "command": provider]])] as [(String, Any)] {
+            var changed = fields
+            changed[key] = value
+            check(decode(changed) == nil, "rejects invalid update state field \(key)")
+        }
+        for key in fields.keys.sorted() {
+            var changed = fields
+            changed[key] = nil
+            check(decode(changed) == nil, "requires update state field \(key)")
+        }
+    }
+
     static func main() {
+        updateStateTests()
         let physical = [interface("wiredA", 4), interface("wiredB", 7), interface("wifi", 8)]
         let one = LinkInterfaces.classify(physical, thunderbolt: ["wiredA"], members: [:])
         check(one.links == [CableLink(name: "wiredA", index: 4, bridged: false)], "accepts only the verified Thunderbolt IP driver, not ordinary wired or Wi-Fi")
@@ -121,6 +166,13 @@ enum ConnectionTests {
         check(DiscoveryProfile.parseTXT(Data(repeating: 0, count: DiscoveryProfile.maxTXTBytes + 1)) == nil,
               "rejects TXT above the record size limit")
         let plain = DiscoveryProfile.parseTXT(txt(required))
+        for link in [LinkKind.cable, .lan] {
+            let onlyUpdate = DiscoveryProfile.parseTXT(txt(required + ["o=u"]), link: link)
+            let combined = DiscoveryProfile.parseTXT(txt(required + ["o=dsu"]), link: link)
+            check(onlyUpdate?.updates == true && onlyUpdate?.displays == false && onlyUpdate?.sends == false
+                  && combined?.updates == true && combined?.displays == true && combined?.sends == true && plain?.updates == false,
+                  "reads o=u independently of display and view on \(link.label)")
+        }
         for field in ["hostid=0123456789abcdef", "paired=1", "extended=1", "t3=\(tagHex)", "extra=1", "flag"] {
             check(plain != nil && DiscoveryProfile.parseTXT(txt(required + [field])) == plain
                   && DiscoveryProfile.parseTXT(txt(required + [field]), link: .lan) == plain,
@@ -204,6 +256,42 @@ enum ConnectionTests {
                               pskBase32: "77777777777777777777777774", createdAt: "", lastUsedAt: "")
         let wrongPeer = StoredPeer(hostID: hostID, displayName: "Receiver", identity: peer.identity,
                                    pskBase32: "AAAAAAAAAAAAAAAAAAAAAAAAAA", createdAt: "", lastUsedAt: "")
+        if let adv = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)", codeField, "o=dsu"])) {
+            let opening = ResolvedReceiver(name: "LOCachy-00112233445566ff", link: link, address: "fe80::1", advertisement: adv)
+            let same = ResolvedReceiver(name: opening.name, link: lanLink, address: "fe80::2", advertisement: adv)
+            let next = ResolvedReceiver(name: "LOCachy-8899aabbccddeeff", link: link, address: opening.address, advertisement: adv)
+            let roles = SessionRole.allCases.compactMap { opening.choice(matching: [peer], role: $0) }
+            if let update = roles.first(where: { $0.role == .update }),
+               let alternate = same.choice(matching: [peer], role: .update), let reopened = next.choice(matching: [peer], role: .update) {
+                check(update.sessionKey == "update:paired:\(hostID)" && update.credential == .paired(peer)
+                      && ReceiverRouting.preferred(roles + [alternate]) == roles,
+                      "routes one paired update session alongside display and view, preferring the cable")
+                check(opening.choice(matching: [], role: .update) == nil
+                      && opening.choice(matching: [wrongPeer], role: .update, remembered: [ReceiverChoice.instanceKey(opening.name): hostID]) == nil,
+                      "update discovery never uses the cable code or an unmatched stored credential")
+                var policy = DialPolicy()
+                let backoff = ReconnectBackoff()
+                func dial(_ offer: ReceiverChoice) -> DialPolicy.Decision {
+                    policy.decide(offer, switchedOn: false, refused: false, backoff: backoff, now: 0)
+                }
+                check(dial(update) == .now, "dials update control regardless of the view switch")
+                policy.passOver(update.sessionKey, offers: [update, alternate])
+                check(policy.update([]).isEmpty && policy.update([update, alternate]).isEmpty
+                      && dial(update) == .no && dial(alternate) == .no,
+                      "does not retry a refused opening across paths or discovery withdrawal")
+                check(policy.update([reopened]) == [update.sessionKey] && dial(reopened) == .now,
+                      "a new opening can authorize update control again")
+                let redial = ReloadRedial(previousPublications: [adv.nonce], noticedAt: 10)
+                let fresh = Data(repeating: 0, count: adv.nonce.count)
+                check(redial.decide(publication: adv.nonce, now: 100) == .no && redial.decide(publication: nil, now: 100) == .no,
+                      "a reload waits for a new publication, not a deadline or stale endpoint")
+                if case .after(let delay) = redial.decide(publication: fresh, now: 10.1) {
+                    check(abs(delay - 0.2) < 0.001 && redial.decide(publication: fresh, now: 10.4) == .now,
+                          "a new publication redials with only the remaining reload grace period")
+                } else { check(false, "a fresh publication uses the reload grace period") }
+            } else { check(false, "resolve update control on both paths and on a new opening") }
+        } else { check(false, "parse paired update advertisement") }
+
         if let both, let pairedOnly = DiscoveryProfile.parseTXT(txt(required + ["t0=\(tagHex)"])) {
             check(PSKDerivation.discoveryTag(psk: Data(repeating: 0xff, count: 16), nonce: both.nonce) == tag,
                   "derives the expected HMAC-SHA256 discovery tag")
@@ -518,7 +606,7 @@ enum ConnectionTests {
         // The TLS identity asks for the direction; nonce and HMAC are the same.
         do {
             let psk = Data(repeating: 0xff, count: 16)
-            for (role, prefix) in [(SessionRole.display, "p"), (.view, "v")] {
+            for (role, prefix) in [(SessionRole.display, "p"), (.view, "v"), (.update, "u")] {
                 let identity = try PSKDerivation.pairedIdentity(psk: psk, role: role)
                 let digits = String(identity.dropFirst())
                 let nonce = Wire.decodeHex(String(digits.prefix(32)))

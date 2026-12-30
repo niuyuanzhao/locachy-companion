@@ -48,6 +48,7 @@ enum ProtocolTests {
         frameTests()
         lobbyTests()
         viewTests()
+        updateLobbyTests()
         frameWindowTests()
         rememberTests()
         annexBTests()
@@ -476,6 +477,34 @@ enum ProtocolTests {
 
     // Receiver-paced video: the hello flag, frameShown routing and the window
     // accounting the capture path runs under its lock.
+    static func updateLobbyTests() {
+        check(SessionRole.update.identityPrefix == "u" && SessionRole.update.label == "Update control",
+              "update control has its own paired identity role")
+        var session = ReceiverSession(role: .update)
+        check(session == .askingUpdate && !session.isActive && !session.keepsAlive,
+              "update control starts in the lobby without keepalive or commands")
+        expectThrow("rejects update state before acceptance") { _ = try session.receiveUpdate(["type": "state"]) }
+        expectThrow("rejects reloading before acceptance") { _ = try session.receiveUpdate(["type": "reloading"]) }
+        expectThrow("rejects updating with extra fields") { _ = try session.receiveUpdate(["type": "updating", "ready": true]) }
+        check((try? session.receiveUpdate(["type": "updating"])) == .accepted && session == .updating
+              && session.isActive && !session.keepsAlive, "accepted update control carries commands without application pings")
+        check((try? session.receiveUpdate(["type": "state"])) == .state, "routes an authenticated state push to the update parser")
+        check((try? session.receiveUpdate(["type": "reloading"])) == .reloading, "routes the clean reload notice")
+        check((try? session.receiveUpdate(["type": "closing"])) == .refused(.closing) && session == .ended,
+              "closing terminates an accepted update channel")
+        for (reason, refusal) in [("off", UpdateRefusal.off), ("scope", .scope), ("busy", .busy)] {
+            session = ReceiverSession(role: .update)
+            check((try? session.receiveUpdate(["type": "refused", "reason": reason])) == .refused(refusal)
+                  && session == .ended && refusal.passesOverOpening == (refusal != .busy)
+                  && (try? session.receiveUpdate(["type": "closing"])) == .ignore,
+                  "update refusal \(reason) ends the lobby and retains its reason through closing")
+        }
+        session = ReceiverSession(role: .update)
+        expectThrow("does not accept closing as an update refusal reason") {
+            _ = try session.receiveUpdate(["type": "refused", "reason": "closing"])
+        }
+    }
+
     static func frameWindowTests() {
         func object(_ json: String) throws -> [String: Any] { try Wire.object(Data(json.utf8)) }
         func withFrameAck(_ value: String) -> String {
@@ -562,6 +591,38 @@ enum ProtocolTests {
             check(false, "frameShown without frameAck is a protocol error")
         } catch {
             check("\(error)".contains("did not offer frameAck"), "frameShown without frameAck is a protocol error with its reason")
+        }
+
+        // Closed-loop window adaptation: opens from 2 to 3 when steady pipeline
+        // residency exceeds one frame period (~32 ms at 60 Hz), caps at
+        // maxFrameWindow (4), and immediately cuts back on queue buildup.
+        var adapted = FrameWindow<Int>(acknowledged: true, fps: 60)
+        do {
+            adapted.sent(at: 1.010, admittedAt: 1.000)
+            try adapted.shown(at: 1.032) // 32 ms pipeline delay -> needed = Int(32/16.67) + 2 = 3
+            check(adapted.limit == 3 && adapted.hasRoom(inFlight: 2),
+                  "adaptive FrameWindow opens to 3 when steady residency exceeds one frame period")
+            // A delay spike > shortest + period (32 + 16.7 = 48.7 ms) immediately cuts back.
+            adapted.sent(at: 1.050, admittedAt: 1.040)
+            try adapted.shown(at: 1.100) // 60 ms pipeline delay -> cutback to 2
+            check(adapted.limit == Wire.frameWindow,
+                  "adaptive FrameWindow cuts back immediately when pipeline delay grows by >1 frame period")
+            // Long receiver pause (> 1 s) does not distort the window.
+            adapted.sent(at: 2.000, admittedAt: 2.000)
+            try adapted.shown(at: 5.000)
+            check(adapted.limit == Wire.frameWindow,
+                  "adaptive FrameWindow ignores pause cutoffs (> 1 s)")
+            // Very high steady residency caps cleanly at Wire.maxFrameWindow (4).
+            var highDelay = FrameWindow<Int>(acknowledged: true, fps: 60)
+            for step in 0..<5 {
+                let t = 10.0 + Double(step) * 0.1
+                highDelay.sent(at: t + 0.015, admittedAt: t)
+                try highDelay.shown(at: t + 0.060) // 60 ms -> needed = 5, capped at 4
+            }
+            check(highDelay.limit == Wire.maxFrameWindow,
+                  "adaptive FrameWindow caps at Wire.maxFrameWindow (4)")
+        } catch {
+            check(false, "adaptive frame window tests: \(error)")
         }
         frameStatsTests()
     }

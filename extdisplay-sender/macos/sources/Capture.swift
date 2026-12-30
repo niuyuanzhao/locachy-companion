@@ -200,7 +200,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         self.transport = transport
         self.panel = panel
         self.pacer = FramePacer(fps: panel.fps)
-        self.frames = FrameWindow(acknowledged: panel.frameAck)
+        self.frames = FrameWindow(acknowledged: panel.frameAck, fps: panel.fps)
         self.hostIDOverride = hostIDOverride
         self.inputCoordinator = inputCoordinator
         self.inputQueue = inputQueue ?? inputCoordinator.queue
@@ -685,7 +685,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         configuration.height = height
         configuration.captureResolution = .best
         configuration.minimumFrameInterval = CMTime(value: 1, timescale: Int32(max(1, panel.fps)))
-        configuration.queueDepth = 3
+        configuration.queueDepth = 4
         let nativeSize = (width == panel.width && height == panel.height)
         if nativeSize && (panel.codec == "hevc420" || panel.codec == "h264" || activeCodec == "h264") {
             configuration.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
@@ -1076,7 +1076,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: panel.fps as CFNumber)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_AverageBitRate, value: 60_000_000 as CFNumber)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_Quality, value: 0.94 as CFNumber)
-        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_DataRateLimits, value: [12_000_000, 1.0] as CFArray)
+        // Bound burst size over a 100 ms window (still 96 Mbps peak) so an
+        // idle-to-drag transition does not emit a ~1 MB spike frame.
+        VTSessionSetProperty(created, key: kVTCompressionPropertyKey_DataRateLimits, value: [1_200_000, 0.1] as CFArray)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_sRGB)
         VTSessionSetProperty(created, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
@@ -1350,11 +1352,11 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         // when AllowFrameReordering is false; sendQueue preserves that exact
         // order while freeing the encoder slot immediately for the next frame.
         sendQueue.async { [weak self] in
-            self?.deliverEncodedSample(sample, encodeMs: encodeMs)
+            self?.deliverEncodedSample(sample, encodeMs: encodeMs, admittedAt: frameStart)
         }
     }
 
-    private func deliverEncodedSample(_ sample: CMSampleBuffer, encodeMs: Double) {
+    private func deliverEncodedSample(_ sample: CMSampleBuffer, encodeMs: Double, admittedAt: TimeInterval) {
         lock.lock()
         let alreadyStopped = stopped
         lock.unlock()
@@ -1374,7 +1376,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             delivered = try lock.withLock {
                 let handedOver = ProcessInfo.processInfo.systemUptime
                 let queued = try transport.sendVideo(data)
-                if queued { frames.sent(at: handedOver) }
+                if queued { frames.sent(at: handedOver, admittedAt: admittedAt) }
                 return queued
             }
         } catch {

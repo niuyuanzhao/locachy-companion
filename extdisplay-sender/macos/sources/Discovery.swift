@@ -88,12 +88,19 @@ struct ReceiverChoice: Equatable, RankedEndpoint {
     // One path to the receiver: the link and the address on it.
     var endpointKey: String { "\(link.index)/\(address)" }
     var peerKey: String { credential.peer.map { Self.pairedKey($0.hostID) } ?? Self.instanceKey(name) }
-    // One session: the receiver and the direction. Routing, backoff and errors are kept per session.
-    var sessionKey: String { role == .view ? Self.viewKey(peerKey) : peerKey }
+    // Routing, backoff and errors are kept per role and receiver.
+    var sessionKey: String {
+        switch role {
+        case .view: return Self.viewKey(peerKey)
+        case .update: return Self.updateKey(peerKey)
+        case .display, .pairing: return peerKey
+        }
+    }
     var receiverKey: String { sessionKey }
     static func pairedKey(_ hostID: String) -> String { "paired:\(hostID)" }
     static func instanceKey(_ name: String) -> String { "instance:\(name)" }
     static func viewKey(_ peerKey: String) -> String { "view:\(peerKey)" }
+    static func updateKey(_ peerKey: String) -> String { "update:\(peerKey)" }
 }
 
 // One endpoint per receiver, the best-ranked one; stable discovery order breaks
@@ -142,7 +149,7 @@ enum ReceiverRouting {
     // stored credential.
     static func isPairedNow(_ connection: ReceiverChoice, _ offers: [ReceiverChoice]) -> Bool {
         connection.credential.peer == nil && offers.contains {
-            $0.name == connection.name && $0.link == connection.link && $0.credential.peer != nil
+            $0.role != .update && $0.name == connection.name && $0.link == connection.link && $0.credential.peer != nil
         }
     }
 
@@ -170,6 +177,7 @@ struct DiscoveryAdvertisement: Equatable {
     var displays = true
     var sends = false
     var asksNow = false
+    var updates = false
 }
 
 // An open pairing window on a LAN receiver that holds no credential of ours.
@@ -211,7 +219,7 @@ struct ResolvedReceiver {
     func choice(matching peers: [StoredPeer], role: SessionRole = .display,
                 remembered: [String: String] = [:]) -> ReceiverChoice? {
         var paired = peers.first { $0.matches(advertisement) }
-        if role != .display, paired == nil, let hostID = remembered[ReceiverChoice.instanceKey(name)] {
+        if role != .display && role != .update, paired == nil, let hostID = remembered[ReceiverChoice.instanceKey(name)] {
             paired = peers.first { $0.hostID == hostID }
         }
         let session = link.kind == .cable ? advertisement.code.map(ReceiverChoice.Credential.session) : nil
@@ -220,6 +228,7 @@ struct ResolvedReceiver {
         case .display: credential = advertisement.displays ? paired.map { .paired($0) } ?? session : nil
         case .view: credential = advertisement.sends ? paired.map { .paired($0) } : nil
         case .pairing: credential = advertisement.sends && !advertisement.displays && paired == nil ? session : nil
+        case .update: credential = advertisement.updates ? paired.map { .paired($0) } : nil
         }
         return credential.map {
             ReceiverChoice(name: name, link: link, address: address, port: DiscoveryProfile.port,
@@ -239,7 +248,7 @@ enum DiscoveryProfile {
     static let wirelessKey = "w"
     // What the receiver offers, one letter each, others are ignored. Absent or
     // `d`: a display; `s`: its screen, to paired computers; `n`: it wants to be
-    // shown now (send mode, `sn`).
+    // shown now (send mode, `sn`); `u`: update control, for authorized paired computers.
     static let offersKey = "o"
     private static let knownTXTKeys = Set(["pv", "n", "code", "pair", "name", wirelessKey, offersKey] + tagKeys)
     private static let tagsPerField = 15
@@ -308,7 +317,8 @@ enum DiscoveryProfile {
                                       wireless: fields[wirelessKey] != nil,
                                       displays: fields[offersKey]?.contains("d") ?? true,
                                       sends: fields[offersKey]?.contains("s") ?? false,
-                                      asksNow: fields[offersKey]?.contains("n") ?? false)
+                                      asksNow: fields[offersKey]?.contains("n") ?? false,
+                                      updates: fields[offersKey]?.contains("u") ?? false)
     }
 
     static func address(_ source: sockaddr_in6, on index: UInt32) -> String? {
@@ -370,19 +380,21 @@ struct ReconnectBackoff {
     }
 }
 
-// Which offers are dialed without a click: a display (or the pairing on a
-// cable) whenever it is there, a receiver's screen while its switch
-// (StoredPeer.showsScreen) is on or the receiver asks for it (send mode).
+// Which offers are dialed without a click: display and cable pairing while
+// offered, a view while requested, and paired update control unless refused.
 struct DialPolicy {
     enum Decision: Equatable { case no, after(TimeInterval), now }
 
-    // Session key -> openings (ReceiverChoice.opening) whose screen the person
-    // closed, or whose stream this Mac cannot show. The next opening is dialed
-    // again, and this one when the person asks.
+    // Session key -> openings (ReceiverChoice.opening) with a dismissed or
+    // unusable view, or a refused update role. The next opening is dialed again.
     private var passedOver: [String: Set<String>] = [:]
 
     func wants(_ offer: ReceiverChoice, switchedOn: Bool) -> Bool {
-        offer.role != .view || ((switchedOn || offer.asksNow) && passedOver[offer.sessionKey] == nil)
+        switch offer.role {
+        case .view: return (switchedOn || offer.asksNow) && passedOver[offer.sessionKey] == nil
+        case .update: return offer.credential.peer != nil && passedOver[offer.sessionKey] == nil
+        case .display, .pairing: return true
+        }
     }
 
     // `refused`: the credential, which only a new pairing replaces.
@@ -410,6 +422,26 @@ struct DialPolicy {
 
     private static func openings(_ offers: [ReceiverChoice], of key: String) -> Set<String> {
         Set(offers.lazy.filter { $0.sessionKey == key }.map(\.opening))
+    }
+}
+
+// An authenticated reload promises that the broker will publish again. Wait for
+// its new nonce, not for a guessed startup time. A small grace period gives the
+// Mac's display teardown time to settle; it is not a host readiness check.
+struct ReloadRedial {
+    static let detail = "Reconnecting…"
+    static let grace: TimeInterval = 0.3
+    let previousPublications: Set<Data>
+    let noticedAt: TimeInterval
+
+    func isFresh(_ publication: Data?) -> Bool {
+        publication.map { !previousPublications.contains($0) } ?? false
+    }
+
+    func decide(publication: Data?, now: TimeInterval) -> DialPolicy.Decision {
+        guard isFresh(publication) else { return .no }
+        let remaining = noticedAt + Self.grace - now
+        return remaining > 0 ? .after(remaining) : .now
     }
 }
 

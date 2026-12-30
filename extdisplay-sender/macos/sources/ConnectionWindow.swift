@@ -44,10 +44,12 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         enum Link {
             case display(Sender)
             case view(ViewSession)
+            case update(UpdateSession)
         }
 
         let link: Link
         let choice: ReceiverChoice
+        let publication: Data?
         var state: SessionState
         // The last period of live frame numbers while active (frameAck receivers).
         var stats: FrameStats? = nil
@@ -61,10 +63,15 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if case .view(let view) = link { return view }
             return nil
         }
+        var update: UpdateSession? {
+            if case .update(let session) = link { return session }
+            return nil
+        }
         var object: AnyObject {
             switch link {
             case .display(let sender): return sender
             case .view(let view): return view
+            case .update(let update): return update
             }
         }
         var action: LobbyCommand? { choice.role == .display ? state.action : nil }
@@ -88,6 +95,10 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         var viewWaits = false
         // Dialed without a click: its switch is on, or it is in send mode.
         var viewWanted = false
+        var update: UpdateSession? = nil
+        var updateChoice: ReceiverChoice? = nil
+        var updateError: String? = nil
+        var reloading = false
 
         var menuAction: ReceiverAction {
             ReceiverAction(key: key, sender: session?.sender, command: session?.action, offer: offer)
@@ -96,7 +107,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if offer != nil { return !pairing }
             return session == nil ? choice != nil : session?.action != nil
         }
-        var linkLabel: String? { (session?.choice ?? choice)?.rank.label ?? offer?.rank.label }
+        var linkLabel: String? { (session?.choice ?? choice ?? updateChoice)?.rank.label ?? offer?.rank.label }
         var showsScreen: Bool { storedPeer?.showsScreen == true }
         var playsSound: Bool { storedPeer?.playsSound != false }
         // The receiver offers its screen to this Mac now.
@@ -104,9 +115,51 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         var inSendMode: Bool { (view?.choice ?? viewChoice)?.asksNow == true }
         // The cable's session code leads to nothing the person here could do.
         var isPairing: Bool { (session?.choice ?? choice)?.role == .pairing }
-        var isOnline: Bool { session != nil || choice != nil || offer != nil || canView || viewWaits }
+        var isOnline: Bool { session != nil || choice != nil || offer != nil || canView || viewWaits || updateChoice != nil }
         // Sessions first, then what is there, then what is away.
-        var order: Int { session != nil || view != nil ? 0 : (isOnline ? 1 : 2) }
+        var order: Int { session != nil || view != nil || update != nil ? 0 : (isOnline ? 1 : 2) }
+
+        var updateStatus: String {
+            if reloading { return ReloadRedial.detail }
+            if updateChoice == nil { return "—" }
+            if let state = update?.readyState { return state.phaseLabel }
+            if updateError != nil { return "Unavailable" }
+            return "Connecting…"
+        }
+
+        var updateAction: UpdateAction? {
+            guard updateChoice != nil, !reloading, let state = update?.readyState else { return nil }
+            if state.phase == .trustNeeded { return .trust }
+            if state.phase == .choicesNeeded { return .choices }
+            if state.canCancel { return .cancel }
+            if state.phase == .reconnectToApply && state.canReload { return .reload }
+            return state.canStartUpdate ? .update : nil
+        }
+
+        var canRestartConnection: Bool {
+            updateChoice != nil && !reloading && update?.readyState?.canReload == true
+        }
+    }
+
+    private enum UpdateAction {
+        case update, cancel, reload, trust, choices, check
+
+        var title: String {
+            switch self {
+            case .update: return "Update"
+            case .cancel: return "Cancel Update"
+            case .reload: return "Reconnect to Apply"
+            case .trust: return "Trust Details…"
+            case .choices: return "Choices…"
+            case .check: return "Check for Updates"
+            }
+        }
+    }
+
+    private struct UpdateTarget {
+        let key: String
+        let session: UpdateSession
+        let action: UpdateAction
     }
 
     private struct ReceiverAction {
@@ -136,6 +189,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let pairButton = NSButton(title: "Pair…", target: nil, action: nil)
     private let forgetButton = NSButton(title: "Forget", target: nil, action: nil)
     private let retryButton = NSButton(title: "Rescan", target: nil, action: nil)
+    private let updateButton = NSButton(title: "Update", target: nil, action: nil)
+    private let updateAllButton = NSButton(title: "Update All", target: nil, action: nil)
     private let viewSwitch = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let soundSwitch = NSButton(checkboxWithTitle: "Sound", target: nil, action: nil)
     private let recording = NSButton(title: "Allow Screen Recording…", target: nil, action: nil)
@@ -176,10 +231,15 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private var selectedKey: String?
     private var lastAutoTried: [String: ReceiverChoice] = [:]
     private var authFailedKeys = Set<String>()
+    private var displayAuthFailures: Set<String> {
+        authFailedKeys.subtracting(storedPeers.map { ReceiverChoice.updateKey(ReceiverChoice.pairedKey($0.hostID)) })
+    }
     private var authFailedCode: [String: String] = [:]
     private var knownDisplayLabels: [String: String] = [:]
     private var sessionErrors: [String: String] = [:]
     private var lobbyRedials: [String: ReceiverSession.Redial] = [:]
+    // A notice from one update connection applies to every role of that host.
+    private var reloadRedials: [String: ReloadRedial] = [:]
     private var reconnectBackoff = ReconnectBackoff()
     private var retryWorkItems: [String: DispatchWorkItem] = [:]
     private var immediateRetryCause: [String: String] = [:]
@@ -273,7 +333,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 self.lastAutoTried.removeAll()
                 self.autoConnectEligible()
             }
-            if state.ready, !self.userOpenedWindow, self.window.isVisible, self.problem == nil, self.authFailedKeys.isEmpty {
+            if state.ready, !self.userOpenedWindow, self.window.isVisible, self.problem == nil, self.displayAuthFailures.isEmpty {
                 self.window.orderOut(nil)
                 self.leaveDock()
             }
@@ -379,10 +439,17 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         render()
     }
 
+    private func publication(of choice: ReceiverChoice) -> Data? {
+        advertisements.first { $0.name == choice.name && $0.link == choice.link && $0.address == choice.address }?.advertisement.nonce
+    }
+
     private func rematchAdvertisements() {
         let previous = Dictionary(uniqueKeysWithValues: choices.map { ($0.sessionKey, $0) })
-        let matched = advertisements.flatMap { receiver in
+        let offered = advertisements.flatMap { receiver in
             SessionRole.allCases.compactMap { receiver.choice(matching: storedPeers, role: $0, remembered: rememberedOverCable) }
+        }
+        let matched = offered.filter { choice in
+            reloadRedials[choice.sessionKey]?.isFresh(publication(of: choice)) != false
         }
         let now = ProcessInfo.processInfo.systemUptime
         // A mark ends with its endpoint's advertisement or after the longest backoff.
@@ -390,12 +457,14 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let isUnreachable = { (choice: ReceiverChoice) in self.unreachable.contains(choice.endpointKey, now: now) }
         let preferred = ReceiverRouting.preferred(matched, skipping: isUnreachable)
         let connected = preferred.filter { sessions[$0.sessionKey] != nil }
-        let idle = preferred.lazy.filter { self.sessions[$0.sessionKey] == nil }
-        // Both directions of as many receivers as can be stored.
-        choices = connected + Array(idle.prefix(max(0, 2 * PeerStore.maxPeers - connected.count)))
+        let idle = preferred.filter { sessions[$0.sessionKey] == nil }
+        // Keep the display/view cap separate: update-only connections must not crowd out displays.
+        let visible = connected.filter { $0.role != .update }.count
+        choices = connected + Array(idle.filter { $0.role != .update }.prefix(max(0, 2 * PeerStore.maxPeers - visible)))
+            + idle.filter { $0.role == .update }
         let presentKeys = Set(choices.map { $0.sessionKey })
-        let viewOffers = matched.filter { $0.role == .view }
-        for key in dialPolicy.update(viewOffers) { resetRetry(for: key) }
+        let viewOffers = offered.filter { $0.role == .view }
+        for key in dialPolicy.update(offered) { resetRetry(for: key) }
         if sendModes.update(viewOffers) { watcher.refresh() }
         closeUnwantedViews()
 
@@ -418,6 +487,15 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         for key in Array(sessionErrors.keys) where !presentKeys.contains(key) && sessions[key] == nil {
             sessionErrors.removeValue(forKey: key)
         }
+        let offeredKeys = Set(matched.map(\.sessionKey))
+        for (key, redial) in reloadRedials where sessions[key] == nil && !offeredKeys.contains(key) {
+            // Once this broker is back, do not wait forever for a role it no longer offers.
+            let peerKey = rememberedOverCable[key].map(ReceiverChoice.pairedKey) ?? storedPeers.map {
+                ReceiverChoice.pairedKey($0.hostID)
+            }.first { key == $0 || key == ReceiverChoice.viewKey($0) || key == ReceiverChoice.updateKey($0) }
+            guard let peerKey, matched.contains(where: { $0.peerKey == peerKey && redial.isFresh(publication(of: $0)) }) else { continue }
+            reloadRedials.removeValue(forKey: key)
+        }
         for key in Array(lobbyRedials.keys) where !presentKeys.contains(key) && sessions[key] == nil {
             lobbyRedials.removeValue(forKey: key)
         }
@@ -437,6 +515,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         // endpoint. An established session survives link advertisements moving,
         // but a new session code under the same instance supersedes the old code.
         for (key, session) in sessions {
+            guard reloadRedials[key] == nil else { continue } // Its old socket is already closing.
             let choice = session.choice
             let offered = matched.filter { $0.sessionKey == key && $0.link.kind == choice.link.kind }
             if session.state == .connecting {
@@ -472,7 +551,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     // ended. ReceiverRouting.shouldMove knows about endpoints that did not answer.
     private func moveToBetterEndpoint(_ choice: ReceiverChoice) {
         let key = choice.sessionKey
-        guard !terminating, !authFailedKeys.contains(key), handoff[key] == nil,
+        guard !terminating, !authFailedKeys.contains(key), reloadRedials[key] == nil, handoff[key] == nil,
               let current = sessions[key],
               ReceiverRouting.shouldMove(current.choice, to: choice, unreachable: unreachable,
                                          now: ProcessInfo.processInfo.systemUptime) else { return }
@@ -480,7 +559,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         // a receiver counts them as two hosts to choose from. Normal teardown
         // redials the preferred endpoint. A view always moves that way: its
         // window waits for the next connection.
-        var redials = current.state == .connecting || current.view != nil
+        var redials = current.state == .connecting || current.view != nil || current.update != nil
         if case .held = current.state { redials = true }
         if redials {
             stopSession(key, reason: "Receiver advertisement updated")
@@ -604,7 +683,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let onlineRows = rows.filter { $0.isOnline }
         for row in onlineRows {
             let name = displayName(for: row)
-            let item = NSMenuItem(title: "\(name): \(rowStatusText(row))", action: nil, keyEquivalent: "")
+            let updateStatus = row.updateStatus == "—" ? "" : " · \(row.updateStatus)"
+            let item = NSMenuItem(title: "\(name): \(rowStatusText(row))\(updateStatus)", action: nil, keyEquivalent: "")
             let submenu = NSMenu(title: name)
             submenu.autoenablesItems = false
             if (row.session != nil || row.choice != nil || row.offer != nil) && !row.isPairing {
@@ -627,6 +707,23 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 sound.state = row.playsSound ? .on : .off
                 submenu.addItem(sound)
             }
+            if let session = row.update, (row.updateAction != nil || row.canRestartConnection) {
+                if submenu.numberOfItems > 0 { submenu.addItem(.separator()) }
+                var actions: [(String, UpdateAction)] = []
+                if let action = row.updateAction {
+                    actions.append((action.title, action))
+                    if action == .update { actions.append((UpdateAction.check.title, .check)) }
+                }
+                if row.canRestartConnection && row.updateAction != .reload {
+                    actions.append(("Restart Connection", .reload))
+                }
+                for (title, action) in actions {
+                    let item = NSMenuItem(title: title, action: #selector(menuUpdatePressed(_:)), keyEquivalent: "")
+                    item.target = self
+                    item.representedObject = UpdateTarget(key: row.key, session: session, action: action)
+                    submenu.addItem(item)
+                }
+            }
             item.submenu = submenu
             menu.addItem(item)
         }
@@ -636,6 +733,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             menu.addItem(allItem)
         }
 
+        if readyUpdates.count >= 2 {
+            let item = NSMenuItem(title: "Update All Hosts", action: #selector(updateAllPressed), keyEquivalent: "")
+            item.target = self
+            menu.addItem(item)
+        }
         if !onlineRows.isEmpty { menu.addItem(NSMenuItem.separator()) }
 
         let showItem = NSMenuItem(title: "Show Window…", action: #selector(menuShowWindowPressed), keyEquivalent: "")
@@ -656,7 +758,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func buildWindow() {
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 490),
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 490),
                           styleMask: [.titled, .closable, .miniaturizable], backing: .buffered, defer: false)
         window.title = "LOCachy Extended Display"
         window.delegate = self
@@ -673,9 +775,13 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         nameColumn.width = 250
         let stateColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("state"))
         stateColumn.title = "Status"
-        stateColumn.width = 310
+        stateColumn.width = 320
+        let updateColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("update"))
+        updateColumn.title = "Update"
+        updateColumn.width = 156
         tableView.addTableColumn(nameColumn)
         tableView.addTableColumn(stateColumn)
+        tableView.addTableColumn(updateColumn)
         tableView.dataSource = self
         tableView.delegate = self
         tableView.usesAlternatingRowBackgroundColors = true
@@ -693,6 +799,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         pairButton.target = self; pairButton.action = #selector(pairPressed)
         forgetButton.target = self; forgetButton.action = #selector(forgetPressed)
         retryButton.target = self; retryButton.action = #selector(retryPressed)
+        updateButton.target = self; updateButton.action = #selector(updatePressed)
+        updateAllButton.target = self; updateAllButton.action = #selector(updateAllPressed)
         recording.target = self; recording.action = #selector(recordingPressed)
         accessibility.target = self; accessibility.action = #selector(accessibilityPressed)
         viewSwitch.target = self; viewSwitch.action = #selector(viewSwitchPressed)
@@ -703,7 +811,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         permissionButtons.orientation = .horizontal
         permissionButtons.spacing = 8
 
-        let actions = NSStackView(views: [connectButton, pairButton, forgetButton, retryButton])
+        let actions = NSStackView(views: [connectButton, pairButton, forgetButton, retryButton, updateButton, updateAllButton])
         actions.orientation = .horizontal
         actions.spacing = 8
 
@@ -815,10 +923,28 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             cell.identifier = id
             cell.lineBreakMode = .byTruncatingTail
         }
+        cell.toolTip = nil
         if id.rawValue == "receiver" {
             let name = displayName(for: item)
             cell.stringValue = item.isOnline ? name : "\(name) (offline)"
             cell.textColor = item.isOnline ? .labelColor : .secondaryLabelColor
+        } else if id.rawValue == "update" {
+            let state = item.update?.readyState
+            cell.stringValue = item.updateStatus
+            cell.textColor = state?.phase == .failed ? .systemRed : .secondaryLabelColor
+            var details = [item.updateError, state?.summary, state?.detail].compactMap { $0 }.filter { !$0.isEmpty }
+            if let state {
+                if state.locked { details.append("The receiver is locked.") }
+                if !state.stalePrograms.isEmpty { details.append("Programs still using old files: \(state.stalePrograms)") }
+                if !state.restartWhy.isEmpty { details.append("Restart reason: \(state.restartWhy)") }
+                if !state.kernel.isEmpty { details.append("Kernel: \(state.kernel)") }
+                if !state.method.isEmpty {
+                    let how = state.methodReason.isEmpty ? state.method : "\(state.method) (\(state.methodReason))"
+                    details.append("Restart method: \(how)")
+                }
+                if !state.blockers.isEmpty && state.detail != state.blockers { details.append("Waiting for: \(state.blockers)") }
+            }
+            cell.toolTip = details.isEmpty ? nil : details.joined(separator: "\n")
         } else {
             cell.stringValue = rowStatusText(item)
             if item.authFailed || item.lastError != nil || item.viewError != nil {
@@ -844,6 +970,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if row.isPairing { return "in send mode, not paired — accept this Mac there to see its screen" }
             return showing.isEmpty ? "waiting to be chosen" : "showing \(showing)"
         case .connecting?, nil:
+            if reloadRedials[row.key] != nil { return ReloadRedial.detail }
             guard !row.authFailed, row.lastError == nil else { return nil }
             return lobbyRedials[row.key]?.detail
         default: return nil
@@ -865,6 +992,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func viewStatusText(_ item: RowItem) -> String? {
         guard item.canView || item.viewWanted else { return nil }
+        if reloadRedials[ReceiverChoice.viewKey(item.key)] != nil { return ReloadRedial.detail }
         let text = item.view?.view?.words(reason: item.viewError) ?? item.viewError
             ?? (item.viewWanted ? "waiting for its screen" : "can show its screen")
         return (item.view?.choice ?? item.viewChoice).map { "\(text) (\($0.rank.label))" } ?? text
@@ -897,7 +1025,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             return "Discovered"
         }
         if item.inSendMode { return "Paired — in send mode, no extended display" }
-        return item.canView ? "Paired" : "Paired (not connected)"
+        return item.canView || item.updateChoice != nil ? "Paired" : "Paired (not connected)"
     }
 
     private func rebuildRows() {
@@ -905,7 +1033,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let pairedRows = Dictionary(uniqueKeysWithValues: storedPeers.map { (ReceiverChoice.pairedKey($0.hostID), $0) })
 
         // Active sessions first
-        for (key, session) in sessions where session.choice.role != .view {
+        for (key, session) in sessions where session.choice.role == .display || session.choice.role == .pairing {
             byKey[key] = RowItem(
                 key: key,
                 choice: choices.first(where: { $0.sessionKey == key }) ?? session.choice,
@@ -916,7 +1044,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             )
         }
         // Discovered receivers
-        for choice in choices where choice.role != .view {
+        for choice in choices where choice.role == .display || choice.role == .pairing {
             let key = choice.sessionKey
             guard byKey[key] == nil else { continue }
             byKey[key] = RowItem(
@@ -949,6 +1077,12 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             byKey[key]?.viewWaits = endedViews[viewKey]?.isOpen == true
             byKey[key]?.viewWanted = offer.map { dialPolicy.wants($0, switchedOn: showsScreen(viewKey)) }
                 ?? (showsScreen(viewKey) || endedViews[viewKey] != nil)
+            let updateKey = ReceiverChoice.updateKey(key)
+            byKey[key]?.update = sessions[updateKey]?.update
+            byKey[key]?.updateChoice = choices.first { $0.sessionKey == updateKey }
+            byKey[key]?.updateError = authFailedKeys.contains(updateKey)
+                ? "Authentication refused — check both versions or re-pair" : sessionErrors[updateKey]
+            byKey[key]?.reloading = reloadRedials[updateKey] != nil || sessions[updateKey]?.update?.reloading == true
         }
         // Open pairing windows of receivers that hold no credential of ours
         for offer in pairingOffers where byKey[offer.key] == nil {
@@ -1012,8 +1146,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         } else if let notice {
             status.stringValue = notice.text
             status.textColor = notice.isError ? .systemRed : .labelColor
-        } else if !authFailedKeys.isEmpty {
-            status.stringValue = authFailedKeys.contains(where: { authFailedCode[$0] == nil })
+        } else if !displayAuthFailures.isEmpty {
+            status.stringValue = displayAuthFailures.contains(where: { authFailedCode[$0] == nil })
                 ? "A paired receiver refused the connection. Check that both ends are up to date, or click Pair… to re-pair."
                 : "A receiver refused its cable session. Check that both ends are up to date and try again."
             status.textColor = .systemRed
@@ -1060,6 +1194,10 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         soundSwitch.isEnabled = viewed != nil
         pairButton.isEnabled = true
         retryButton.isEnabled = true
+        let updateAction = selectedRow?.updateAction
+        updateButton.title = updateAction?.title ?? "Update"
+        updateButton.isEnabled = updateAction != nil
+        updateAllButton.isEnabled = readyUpdates.count >= 2
         updateStatusItem()
     }
 
@@ -1069,6 +1207,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         switch sessions[key]?.link {
         case .display(let sender)?: sender.stop(reason)
         case .view(let view)?: view.end(reason)
+        case .update(let update)?: update.stop(reason)
         case nil: break
         }
     }
@@ -1152,8 +1291,10 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                   !sessions.values.contains(where: { $0.choice.id == choice.id }) else { continue }
             if choice.role == .display, choice.link.kind == .lan, let hostID = choice.credential.peer?.hostID,
                rememberedOverCable.contains(where: { $0.value == hostID && sessions[$0.key] != nil }) { continue }
-            switch dialPolicy.decide(choice, switchedOn: showsScreen(key), refused: authFailedKeys.contains(key),
-                                     backoff: reconnectBackoff, now: now) {
+            let decision = dialPolicy.decide(choice, switchedOn: showsScreen(key), refused: authFailedKeys.contains(key),
+                                             backoff: reconnectBackoff, now: now)
+            let reload = reloadRedials[key]?.decide(publication: publication(of: choice), now: now)
+            switch decision == .now ? reload ?? .now : decision {
             case .no: continue
             case .after(let delay):
                 if retryWorkItems[key] == nil { scheduleRetry(for: key, delay: delay) }
@@ -1167,7 +1308,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func startSession(for choice: ReceiverChoice, byPerson: Bool = false) {
         let key = choice.sessionKey
-        guard sessions[key] == nil, !sessions.values.contains(where: { $0.choice.id == choice.id }) else { return }
+        guard sessions[key] == nil, !sessions.values.contains(where: { $0.choice.id == choice.id }),
+              reloadRedials[key]?.isFresh(publication(of: choice)) != false else { return }
         // A parked connection is only allowed during its move to a better-ranked endpoint.
         guard ReceiverRouting.canDial(choice, beside: handoff[key]?.choice),
               !handoff.values.contains(where: { $0.choice.id == choice.id }) else { return }
@@ -1179,6 +1321,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                                                 interface: choice.link.name, kind: choice.link.kind)
             guard endpoint.interfaceIndex == choice.link.index else {
                 throw SenderError("The \(choice.link.kind.label) interface changed.")
+            }
+            if choice.role == .update {
+                guard let peer = choice.credential.peer else { return }
+                begin(.update(try makeUpdate(for: choice, peer: peer, endpoint: endpoint)), for: choice)
+                return
             }
             if choice.role == .view, let peer = choice.credential.peer {
                 begin(.view(try makeView(for: choice, peer: peer, endpoint: endpoint)), for: choice, byPerson: byPerson)
@@ -1243,7 +1390,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     self.peerStore.touchLastUsed(hostID: peer.hostID, displayName: panel.displayLabel)
                 }
                 self.rebuildRows()
-                if !self.userOpenedWindow && self.authFailedKeys.isEmpty && PermissionState.current().ready {
+                if !self.userOpenedWindow && self.displayAuthFailures.isEmpty && PermissionState.current().ready {
                     self.window.orderOut(nil)
                     self.leaveDock()
                 }
@@ -1288,9 +1435,9 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func begin(_ link: ActiveSession.Link, for choice: ReceiverChoice, byPerson: Bool = false) {
         let key = choice.sessionKey
-        sessions[key] = ActiveSession(link: link, choice: choice, state: .connecting)
+        sessions[key] = ActiveSession(link: link, choice: choice, publication: publication(of: choice), state: .connecting)
         if choice.role != .view || byPerson { sessionErrors.removeValue(forKey: key) }
-        if !discoveryErrorIsPolicy { problem = nil }
+        if choice.role != .update && !discoveryErrorIsPolicy { problem = nil }
         rebuildRows()
         switch link {
         case .display(let sender): sender.run()
@@ -1298,7 +1445,56 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             endedViews.removeValue(forKey: key)
             if byPerson { NSApplication.shared.setActivationPolicy(.regular) }
             view.start(byPerson: byPerson)
+        case .update(let update): update.start()
         }
+    }
+
+    private func makeUpdate(for choice: ReceiverChoice, peer: StoredPeer, endpoint: ReceiverEndpoint) throws -> UpdateSession {
+        let key = choice.sessionKey
+        let update = try UpdateSession(endpoint: endpoint, peer: peer)
+        update.onState = { [weak self, weak update] _ in
+            guard let self, let update, self.sessions[key]?.update === update else { return }
+            self.sessions[key]?.state = .active("")
+            self.established(key)
+            self.rebuildRows()
+        }
+        update.onReloading = { [weak self, weak update] in
+            guard let self, let update, self.sessions[key]?.update === update else { return }
+            self.expectReload(for: choice)
+        }
+        update.onEnd = { [weak self, weak update] reason, authFailed, refusal, redial in
+            guard let self, let update else { return }
+            self.ended(for: key, session: update, reason: reason, authFailed: authFailed,
+                       updateRefusal: refusal, expectedReload: redial == .reload)
+        }
+        return update
+    }
+
+    private func expectReload(for choice: ReceiverChoice) {
+        let peerKey = choice.peerKey
+        let peerSessions = sessions.values.filter {
+            $0.choice.peerKey == peerKey || (rememberedOverCable[$0.choice.peerKey].map(ReceiverChoice.pairedKey) == peerKey)
+        }
+        let peerChoices = choices.filter { $0.peerKey == peerKey }
+        let keys = Set(peerSessions.map(\.choice.sessionKey)).union(peerChoices.filter {
+            dialPolicy.wants($0, switchedOn: showsScreen($0.sessionKey)) && !authFailedKeys.contains($0.sessionKey)
+        }.map(\.sessionKey))
+        // Use both the last resolved offers and the offers actually dialed; a
+        // goodbye may already have removed either link of the departing broker.
+        let previous = Set(peerSessions.compactMap(\.publication)).union(advertisements.filter {
+            choice.credential.peer?.matches($0.advertisement) == true
+        }.map(\.advertisement.nonce))
+        let redial = ReloadRedial(previousPublications: previous, noticedAt: ProcessInfo.processInfo.systemUptime)
+        for key in keys {
+            reloadRedials[key] = redial
+            resetRetry(for: key)
+            lobbyRedials.removeValue(forKey: key)
+            sessionErrors.removeValue(forKey: key)
+            handoff[key]?.sender?.stop(ReloadRedial.detail)
+            if key != choice.sessionKey { stopSession(key, reason: ReloadRedial.detail) }
+        }
+        // Keep resolving on the same interfaces. No polling during a reload.
+        rematchAdvertisements()
     }
 
     private func makeView(for choice: ReceiverChoice, peer: StoredPeer, endpoint: ReceiverEndpoint) throws -> ViewSession {
@@ -1341,15 +1537,18 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func established(_ key: String) {
         // A surviving LAN slot's held update cannot clear a cable auth refusal.
-        guard !authFailedKeys.contains(key) else { return }
+        guard !authFailedKeys.contains(key), reloadRedials[key]?.isFresh(sessions[key]?.publication) != false else { return }
+        reloadRedials.removeValue(forKey: key)
         lobbyRedials.removeValue(forKey: key)
         reconnectBackoff.reset(for: key)
         immediateRetryCause.removeValue(forKey: key)
         sessionErrors.removeValue(forKey: key)
         authFailedKeys.remove(key)
         authFailedCode.removeValue(forKey: key)
-        discoveryErrorIsPolicy = false
-        problem = nil
+        if sessions[key]?.choice.role != .update {
+            discoveryErrorIsPolicy = false
+            problem = nil
+        }
     }
 
     private func resetStaleScreenCaptureTCC() {
@@ -1363,7 +1562,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     }
 
     private func ended(for key: String, session: AnyObject, reason: String, authFailed: Bool,
-                       redial: ReceiverSession.Redial? = nil, byPerson: Bool = false) {
+                       redial: ReceiverSession.Redial? = nil, byPerson: Bool = false,
+                       updateRefusal: UpdateRefusal? = nil, expectedReload: Bool = false) {
         if handoff[key]?.object === session {
             handoff.removeValue(forKey: key)
             let deliver = pendingHello.removeValue(forKey: key)
@@ -1414,7 +1614,20 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 }
                 return
             }
-            if !view.awaitsNext, !authFailed { dialPolicy.passOver(key, offers: viewOffers) }
+            if !view.awaitsNext, !authFailed, reloadRedials[key] == nil { dialPolicy.passOver(key, offers: viewOffers) }
+        }
+        if expectedReload || reloadRedials[key]?.isFresh(current.publication) == false {
+            // End of a retiring socket: no authentication latch, path penalty or failure banner.
+            rematchAdvertisements()
+            return
+        }
+        if updateRefusal?.passesOverOpening == true {
+            let offers = advertisements.compactMap { $0.choice(matching: storedPeers, role: .update) }
+            dialPolicy.passOver(key, offers: offers + [current.choice])
+            sessionErrors[key] = reason
+            resetRetry(for: key)
+            rematchAdvertisements()
+            return
         }
         if let redial {
             // The receiver, not a local disconnect latch, decides when this
@@ -1429,8 +1642,9 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             autoConnectEligible()
             return
         }
+        reloadRedials.removeValue(forKey: key) // A failure of the *new* connection is not the old shutdown.
         lobbyRedials.removeValue(forKey: key)
-        if reason.contains("-3801") {
+        if current.update == nil && reason.contains("-3801") {
             resetStaleScreenCaptureTCC()
             _ = CGRequestScreenCaptureAccess()
             problem = "Allow Screen Recording for LOCachy Extended Display in System Settings → Privacy & Security."
@@ -1444,7 +1658,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 } else {
                     authFailedKeys.remove(key)
                 }
-            } else {
+            } else if current.update == nil {
                 showSetupWindow()
             }
         } else if reason == "Closed on this Mac" {
@@ -1544,6 +1758,116 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
 
+    private var readyUpdates: [UpdateSession] {
+        rows.compactMap { $0.updateAction == .update ? $0.update : nil }
+    }
+
+    @objc private func updateAllPressed() {
+        let ready = readyUpdates
+        guard ready.count >= 2 else { return }
+        // Each connection has its own nonblocking transport queue.
+        ready.forEach { $0.update() }
+    }
+
+    @objc private func updatePressed() {
+        guard let row = rows.first(where: { $0.key == selectedKey }),
+              let session = row.update, let action = row.updateAction else { return }
+        performUpdate(UpdateTarget(key: row.key, session: session, action: action))
+    }
+
+    @objc private func menuUpdatePressed(_ item: NSMenuItem) {
+        if let target = item.representedObject as? UpdateTarget { performUpdate(target) }
+    }
+
+    private func performUpdate(_ target: UpdateTarget) {
+        guard let row = rows.first(where: { $0.key == target.key }), row.update === target.session,
+              let state = target.session.readyState else { return }
+        switch target.action {
+        case .check:
+            guard row.updateAction == .update else { return }
+            target.session.check()
+        case .update:
+            guard row.updateAction == .update else { return }
+            target.session.update()
+        case .cancel:
+            guard row.updateAction == .cancel else { return }
+            target.session.cancel()
+        case .reload:
+            guard row.canRestartConnection else { return }
+            target.session.reload()
+        case .trust, .choices:
+            guard row.updateAction == target.action else { return }
+            showUpdateSheet(target, state: state, name: displayName(for: row))
+        }
+    }
+
+    @objc private func copyUpdateCommand(_ button: NSButton) {
+        guard let command = button.identifier?.rawValue else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+    }
+
+    private func showUpdateSheet(_ target: UpdateTarget, state: UpdateHostState, name: String) {
+        guard window.attachedSheet == nil else { return }
+        showUserWindow()
+        let alert = NSAlert()
+        alert.messageText = "\(target.action == .trust ? "Trust details" : "Provider choices") — \(name)"
+        alert.informativeText = target.action == .trust
+            ? "Review the keys and run the command on \(name) if you decide to trust them. The Mac never imports keys for you."
+            : "Choose a package from each list. Replace PACKAGE in the command before running it on \(name)."
+        alert.addButton(withTitle: "Resume Update").keyEquivalent = ""
+        alert.addButton(withTitle: "Close").keyEquivalent = "\u{1b}"
+        let text: String
+        let command: String
+        if target.action == .trust {
+            command = state.trustCommand
+            text = (state.trustKeys.map {
+                "Package: \($0.package)\nFingerprint: \($0.fingerprint)\nOrigin: \($0.origin)\nOwner: \($0.owner)"
+            } + [command]).joined(separator: "\n\n")
+        } else {
+            command = state.choices.map(\.command).filter { !$0.isEmpty }.joined(separator: "\n")
+            text = state.choices.map {
+                "Capability: \($0.capability)\nRequirement: \($0.spec)\nPackages: \($0.options.joined(separator: ", "))\n\($0.command)"
+            }.joined(separator: "\n\n")
+        }
+        let scroll = NSTextView.scrollableTextView()
+        if let view = scroll.documentView as? NSTextView {
+            view.string = text
+            view.isEditable = false
+            view.isSelectable = true
+            view.font = .monospacedSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+            view.textContainerInset = NSSize(width: 6, height: 6)
+        }
+        scroll.borderType = .bezelBorder
+        let copy = NSButton(title: "Copy Command", target: self, action: #selector(copyUpdateCommand(_:)))
+        copy.identifier = NSUserInterfaceItemIdentifier(command)
+        copy.isEnabled = !command.isEmpty
+        let accessory = NSStackView(views: [scroll, copy])
+        accessory.orientation = .vertical
+        accessory.alignment = .leading
+        NSLayoutConstraint.activate([
+            scroll.widthAnchor.constraint(equalToConstant: 460),
+            scroll.heightAnchor.constraint(equalToConstant: 175)
+        ])
+        accessory.setFrameSize(accessory.fittingSize)
+        alert.accessoryView = accessory
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            guard let row = self.rows.first(where: { $0.key == target.key }), row.update === target.session,
+                  row.updateChoice != nil, let latest = target.session.readyState else {
+                self.showNotice("The update connection changed. Select \(name) and try again.", isError: false)
+                self.render()
+                return
+            }
+            if latest.phase == state.phase {
+                target.session.update()
+            } else {
+                self.showNotice("The update state changed. Review it before continuing.", isError: false)
+                self.render()
+            }
+        }
+    }
+
     private var viewOffers: [ReceiverChoice] {
         advertisements.compactMap { $0.choice(matching: storedPeers, role: .view, remembered: rememberedOverCable) }
     }
@@ -1605,6 +1929,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     private func closeView(_ key: String) {
         endedViews.removeValue(forKey: key)?.close()
+        reloadRedials.removeValue(forKey: key)
         sessionErrors.removeValue(forKey: key)
         resetRetry(for: key)
         sessions[key]?.view?.close()
@@ -1775,8 +2100,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         if let resetHostID { changed.insert(resetHostID) }
         for hostID in changed {
             let peerKey = ReceiverChoice.pairedKey(hostID), viewKey = ReceiverChoice.viewKey(peerKey)
+            let updateKey = ReceiverChoice.updateKey(peerKey)
             if current[hostID] == nil { closeView(viewKey) }
-            for key in [peerKey, viewKey] {
+            dialPolicy.allow(updateKey)
+            for key in [peerKey, viewKey, updateKey] {
+                reloadRedials.removeValue(forKey: key)
                 resetRetry(for: key)
                 authFailedKeys.remove(key)
                 authFailedCode.removeValue(forKey: key)

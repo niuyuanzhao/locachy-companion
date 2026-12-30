@@ -143,6 +143,9 @@ final class SecureTransport {
     var onViewing: (() -> Void)?
     var onControl2: (([String: Any]) -> Void)?
     var onVideo: ((Data) -> Void)?
+    // Update control has no stream and does not share view callbacks.
+    var onUpdate: ((ReceiverSession.UpdateEvent, Data) throws -> Void)?
+    private var updateRefusal: UpdateRefusal?
     // The reason, whether the credential was refused, and why to dial again.
     var onEnd: ((String, Bool, ReceiverSession.Redial?) -> Void)?
 
@@ -262,6 +265,9 @@ final class SecureTransport {
         guard role != .view || (storedHostID != nil && identity.hasPrefix(role.identityPrefix)) else {
             throw SenderError("A receiver shows its screen only to a paired Mac")
         }
+        guard role != .update || (storedHostID != nil && identity.hasPrefix("u")) else {
+            throw SenderError("Update control requires a paired Mac with an update identity")
+        }
         guard role != .pairing || storedHostID == nil else { throw SenderError("This receiver is already paired") }
         self.role = role
         session = ReceiverSession(role: role)
@@ -364,12 +370,14 @@ final class SecureTransport {
                 let now = ProcessInfo.processInfo.systemUptime
                 let elapsed = now - self.phaseStartedAt
                 switch self.session {
-                case .greeting where !self.ready && elapsed >= 10, .asking(held: false) where !self.ready && elapsed >= 10:
-                    self.finish(String(format: "Receiver handshake timed out (%.1fs)", elapsed), force: true)
-                case .greeting where self.ready && elapsed >= 6:
-                    self.finish("Receiver did not send hello or held within 6 seconds", force: true)
-                case .asking(held: false) where self.ready && elapsed >= 6:
-                    self.finish("Receiver did not answer the request to see its screen within 6 seconds", force: true)
+                case .greeting, .asking(held: false), .askingUpdate:
+                    if !self.ready && elapsed >= 10 {
+                        self.finish(String(format: "Receiver handshake timed out (%.1fs)", elapsed), force: true)
+                    } else if self.ready && elapsed >= 6 {
+                        let expected = self.role == .update ? "grant or refuse update control"
+                            : self.role == .view ? "answer the request to see its screen" : "send hello or held"
+                        self.finish("Receiver did not \(expected) within 6 seconds", force: true)
+                    }
                 case .active, .viewing(streaming: true):
                     let age = now - self.lastReceived
                     if age >= 6 {
@@ -380,7 +388,9 @@ final class SecureTransport {
                     }
                 case .releasing where elapsed >= 6:
                     self.finish("Timed out waiting for the receiver to close after release", force: true)
-                default: break // Held connections and a view being started rely on TCP keepalive alone.
+                case .ended where elapsed >= 6:
+                    if let refusal = self.updateRefusal { self.finish(refusal.detail, force: true) }
+                default: break // A held connection or a view being started relies on TCP keepalive alone.
                 }
             }
             self.timer = timer
@@ -437,6 +447,29 @@ final class SecureTransport {
         guard !ended else { return }
         if case .viewing = session, !Wire.isControl(payload) { onVideo?(payload); return }
         let object = try Wire.object(payload)
+        if role == .update {
+            let event = try session.receiveUpdate(object)
+            switch event {
+            case .refused(.closing):
+                if updateRefusal == nil { try onUpdate?(event, payload) }
+                finish((updateRefusal ?? .closing).detail)
+            case .refused(let refusal):
+                // The host sends refusal and then closes; keep its reason if EOF wins.
+                updateRefusal = refusal
+                phaseStartedAt = lastReceived
+                try onUpdate?(event, payload)
+            case .ignore:
+                if let refusal = updateRefusal, object.count == 1, object["type"] as? String == "closing" {
+                    finish(refusal.detail)
+                }
+            case .accepted:
+                // After the lobby the host pushes state. No periodic application wakeup.
+                timer?.cancel(); timer = nil
+                try onUpdate?(event, payload)
+            case .state, .reloading: try onUpdate?(event, payload)
+            }
+            return
+        }
         let event = try session.receive(object, storedHostID: storedHostID, role: role)
         switch event {
         case .start:

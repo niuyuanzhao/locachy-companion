@@ -10,13 +10,14 @@ enum FrameAdmission: Equatable {
     case paced(delay: TimeInterval)
 }
 
-// Bounds VideoToolbox encode concurrency (2 frames in flight) and post-encode
-// packetization/send handoff while preserving frame pacing without stalling on
-// fixed 16 ms retries when a frame arrives just inside the minimum interval.
-// A send completes when Network.framework has processed it; a receiver that
-// acknowledges frames further bounds the pipeline through FrameWindow.
+// Bounds VideoToolbox encode concurrency to one frame at a time (Apple's
+// hardware encoder executes frames serially, so queueing a second encode adds
+// pure FIFO latency and commits an older screenshot instead of letting
+// FrameWindow keep the newest capture) and keeps send handoff paced without
+// stalling on fixed 16 ms retries. A receiver that acknowledges frames bounds
+// the end-to-end pipeline adaptively through FrameWindow.
 struct FramePacer {
-    static let maxInFlightEncodes = 2
+    static let maxInFlightEncodes = 1
     static let maxInFlightSends = 2
     static let busyFallbackDelay: TimeInterval = 0.016
     static let minimumPacedDelay: TimeInterval = 0.001
@@ -28,7 +29,7 @@ struct FramePacer {
     private(set) var hasSubmitted = false
 
     init(fps: Int) {
-        self.minInterval = 0.45 / Double(max(1, fps))
+        self.minInterval = 0.75 / Double(max(1, fps))
     }
 
     mutating func tryAdmit(now: TimeInterval, transportCanAccept: Bool, forceAdmission: Bool) -> FrameAdmission {

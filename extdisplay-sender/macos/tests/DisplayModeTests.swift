@@ -222,52 +222,49 @@ enum DisplayModeTests {
 
     static func testFramePacer() {
         var pacer = FramePacer(fps: 60)
-        // minInterval = 0.45 / 60 = 0.0075 s (7.5 ms).
-        check(abs(pacer.minInterval - 0.0075) < 0.0001,
-              "FramePacer derives 7.5 ms minimum interval at 60 Hz")
+        // minInterval = 0.75 / 60 = 0.0125 s (12.5 ms).
+        check(abs(pacer.minInterval - 0.0125) < 0.0001,
+              "FramePacer derives 12.5 ms minimum interval at 60 Hz")
 
         // First frame admitted immediately even at t = 0.0.
         check(pacer.tryAdmit(now: 0.0, transportCanAccept: true, forceAdmission: false) == .admit
               && pacer.inFlightEncodes == 1,
               "FramePacer admits first frame immediately")
 
-        // Frame arriving 3 ms later is paced for exact remaining 4.5 ms, not 16 ms.
-        if case .paced(let delay) = pacer.tryAdmit(now: 0.003, transportCanAccept: true, forceAdmission: false) {
-            check(abs(delay - 0.0045) < 0.0002 && pacer.inFlightEncodes == 1,
+        // While the single encode slot is occupied, another submit is rejected as .busy.
+        check(pacer.tryAdmit(now: 0.005, transportCanAccept: true, forceAdmission: false) == .busy
+              && pacer.inFlightEncodes == 1,
+              "FramePacer keeps at most 1 encode in flight in VideoToolbox")
+
+        // Frame 1 finishes VT encode and hands off to sendQueue -> encode slot frees immediately.
+        pacer.finishEncode(handoffToSend: true)
+        check(pacer.inFlightEncodes == 0 && pacer.inFlightSends == 1,
+              "FramePacer transfers completed encode atomically to send slot")
+
+        // Frame arriving 5 ms after previous submit is paced for exact remaining 7.5 ms, not 16 ms.
+        if case .paced(let delay) = pacer.tryAdmit(now: 0.005, transportCanAccept: true, forceAdmission: false) {
+            check(abs(delay - 0.0075) < 0.0002 && pacer.inFlightEncodes == 0,
                   "FramePacer returns exact remaining delay (\(String(format: "%.2f", delay * 1000))ms) when inside minInterval")
         } else {
             check(false, "FramePacer returns .paced(delay:) when inside minInterval")
         }
 
-        // Frame arriving 7.2 ms later is clamped to >= 1 ms minimum pacing delay.
-        if case .paced(let delay) = pacer.tryAdmit(now: 0.0072, transportCanAccept: true, forceAdmission: false) {
+        // Frame arriving 12.2 ms later is clamped to >= 1 ms minimum pacing delay.
+        if case .paced(let delay) = pacer.tryAdmit(now: 0.0122, transportCanAccept: true, forceAdmission: false) {
             check(abs(delay - FramePacer.minimumPacedDelay) < 0.0001,
                   "FramePacer clamps tiny remaining pacing delay to 1 ms floor")
         } else {
             check(false, "FramePacer clamps tiny remaining pacing delay to 1 ms floor")
         }
 
-        // Second frame at 16.67 ms enters VT concurrently while frame 1 is still encoding (2 in flight).
+        // Frame 2 admitted at 16.67 ms once minInterval has passed.
         check(pacer.tryAdmit(now: 0.01667, transportCanAccept: true, forceAdmission: false) == .admit
-              && pacer.inFlightEncodes == 2,
-              "FramePacer allows up to 2 frames in flight in VideoToolbox")
-
-        // Third frame while 2 are encoding is rejected as .busy.
-        check(pacer.tryAdmit(now: 0.03333, transportCanAccept: true, forceAdmission: false) == .busy
-              && pacer.inFlightEncodes == 2,
-              "FramePacer rejects a 3rd concurrent encode as .busy")
-
-        // Frame 1 finishes VT encode and hands off to sendQueue -> encode slot frees immediately.
-        pacer.finishEncode(handoffToSend: true)
-        check(pacer.inFlightEncodes == 1 && pacer.inFlightSends == 1,
-              "FramePacer transfers completed encode atomically to send slot")
-        check(pacer.tryAdmit(now: 0.03333, transportCanAccept: true, forceAdmission: false) == .admit
-              && pacer.inFlightEncodes == 2,
-              "FramePacer admits frame 3 as soon as frame 1 hands off to sendQueue")
+              && pacer.inFlightEncodes == 1,
+              "FramePacer admits frame 2 once encode slot is free and minInterval passed")
 
         // Send queue backpressure caps at 2 in-flight sends; transport backpressure also returns .busy.
         pacer.finishEncode(handoffToSend: true)
-        check(pacer.inFlightEncodes == 1 && pacer.inFlightSends == 2
+        check(pacer.inFlightEncodes == 0 && pacer.inFlightSends == 2
               && pacer.tryAdmit(now: 0.050, transportCanAccept: true, forceAdmission: false) == .busy,
               "FramePacer respects maxInFlightSends backpressure")
         pacer.finishSend()
@@ -276,12 +273,11 @@ enum DisplayModeTests {
               "FramePacer respects transport.canAcceptVideo backpressure")
 
         // forceAdmission bypasses minInterval (for timer expiry) while still enforcing capacity.
-        check(pacer.tryAdmit(now: 0.034, transportCanAccept: true, forceAdmission: true) == .admit
-              && pacer.inFlightEncodes == 2,
+        check(pacer.tryAdmit(now: 0.018, transportCanAccept: true, forceAdmission: true) == .admit
+              && pacer.inFlightEncodes == 1,
               "FramePacer honors forceAdmission when a slot is free")
 
         // Underflow protection.
-        pacer.finishEncode(handoffToSend: false)
         pacer.finishEncode(handoffToSend: false)
         pacer.finishEncode(handoffToSend: false)
         pacer.finishSend()

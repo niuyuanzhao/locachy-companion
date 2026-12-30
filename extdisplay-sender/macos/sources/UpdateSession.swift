@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+import Foundation
+
+struct UpdateHostState: Decodable, Equatable, Sendable {
+    enum Phase: String, Decodable, Sendable {
+        case idle, checking, queued, downloading, building, applying, failed
+        case trustNeeded = "trust_needed", choicesNeeded = "choices_needed"
+        case appliedLive = "applied_live", reconnectToApply = "reconnect_to_apply", restartNeeded = "restart_needed"
+    }
+
+    struct TrustKey: Decodable, Equatable, Sendable {
+        let package: String
+        let fingerprint: String
+        let origin: String
+        let owner: String
+    }
+
+    struct Choice: Decodable, Equatable, Sendable {
+        let capability: String
+        let spec: String
+        let options: [String]
+        let command: String
+    }
+
+    private let type: String
+    let phase: Phase
+    let summary: String
+    let detail: String
+    let locked: Bool
+    let pendingCount: Int
+    let canReload: Bool
+    let canCancel: Bool
+    let stalePrograms: String
+    let restartWhy: String
+    let kernel: String
+    let method: String
+    let methodReason: String
+    let blockers: String
+    let trustCommand: String
+    let trustKeys: [TrustKey]
+    let choices: [Choice]
+
+    static func parse(_ payload: Data) throws -> Self {
+        let state = try JSONDecoder().decode(Self.self, from: payload)
+        guard state.type == "state", state.pendingCount >= 0 else { throw SenderError("Invalid update state") }
+        return state
+    }
+
+    var canStartUpdate: Bool {
+        switch phase {
+        case .idle, .appliedLive, .failed, .restartNeeded: return !canCancel
+        default: return false
+        }
+    }
+
+    var phaseLabel: String {
+        switch phase {
+        case .idle:
+            if pendingCount == 1 { return "1 update" }
+            if pendingCount > 1 { return "\(pendingCount) updates" }
+            return summary.isEmpty ? "Ready" : summary
+        case .checking: return "Checking…"
+        case .queued: return "Queued"
+        case .downloading: return "Downloading…"
+        case .building: return "Building…"
+        case .applying: return "Applying…"
+        case .trustNeeded: return "Trust needed"
+        case .choicesNeeded: return "Choice needed"
+        case .appliedLive: return "Applied live"
+        case .reconnectToApply: return "Reconnect to apply"
+        case .restartNeeded: return "Restart needed"
+        case .failed: return "Failed"
+        }
+    }
+}
+
+// Like ViewSession, lifecycle and UI callbacks are confined to the main queue.
+final class UpdateSession {
+    enum Redial: Equatable, Sendable { case reload }
+
+    var onState: ((UpdateHostState) -> Void)?
+    var onReloading: (() -> Void)?
+    var onEnd: ((_ reason: String, _ authFailed: Bool, _ refusal: UpdateRefusal?, _ redial: Redial?) -> Void)?
+    private(set) var state: UpdateHostState?
+    private(set) var reloading = false
+    private let transport: SecureTransport
+    private var accepted = false
+    private var refusal: UpdateRefusal?
+    private var ended = false
+
+    init(endpoint: ReceiverEndpoint, peer: StoredPeer) throws {
+        transport = try SecureTransport(endpoint: endpoint, peer: peer, role: .update)
+        transport.onUpdate = { [weak self] event, payload in
+            // Decode on the connection queue, then deliver only typed values to the main queue.
+            let state = event == .state ? try UpdateHostState.parse(payload) : nil
+            DispatchQueue.main.async {
+                guard let self, !self.ended else { return }
+                switch event {
+                case .accepted:
+                    self.accepted = true
+                    self.send(.status)
+                case .state:
+                    guard !self.reloading, let state, state != self.state else { return }
+                    self.state = state
+                    self.onState?(state)
+                case .reloading:
+                    guard !self.reloading else { return }
+                    self.reloading = true
+                    self.onReloading?()
+                case .refused(let refusal): self.refusal = refusal
+                case .ignore: break
+                }
+            }
+        }
+        transport.onEnd = { [weak self] reason, authFailed, _ in
+            DispatchQueue.main.async {
+                guard let self, !self.ended else { return }
+                self.ended = true
+                self.onEnd?(self.reloading ? ReloadRedial.detail : self.refusal?.detail ?? reason,
+                            !self.reloading && authFailed, self.refusal, self.reloading ? .reload : nil)
+                self.onEnd = nil
+            }
+        }
+    }
+
+    var readyState: UpdateHostState? { accepted && !ended && !reloading ? state : nil }
+
+    func start() { transport.start() }
+    func stop(_ reason: String) {
+        accepted = false
+        transport.stop(reason)
+    }
+
+    func check() { if readyState?.canStartUpdate == true { send(.check) } }
+    func update() {
+        guard let state = readyState,
+              state.canStartUpdate || state.phase == .trustNeeded || state.phase == .choicesNeeded else { return }
+        send(.update)
+    }
+    func cancel() { if readyState?.canCancel == true { send(.cancel) } }
+    func reload() { if readyState?.canReload == true { send(.reload) } }
+
+    private enum Command: String { case status, check, update, cancel, reload }
+    private func send(_ command: Command) {
+        guard accepted, !ended, !reloading else { return }
+        transport.sendObject(["type": command.rawValue])
+    }
+}
