@@ -57,6 +57,10 @@ enum ProtocolTests {
         nameTests()
         pairingWireTests()
         scrollSemanticTests()
+        trackpadPinchTests()
+        dockSwipeTests()
+        edgeScrollTests()
+        gestureTapAndValidationTests()
         modifierTransitionTests()
         modifierRepeatTests()
         commandSideTests()
@@ -124,10 +128,11 @@ enum ProtocolTests {
                                       with: "[{\"codec\":\"h264\",\"maxWidth\":4096,\"maxHeight\":4096,\"maxFramesPerSecond\":60},{\"codec\":\"hevc420\",\"maxWidth\":4096,\"maxHeight\":4096,\"maxFramesPerSecond\":60},{\"codec\":\"hevc444\",\"maxWidth\":4096,\"maxHeight\":4096,\"maxFramesPerSecond\":60},{\"codec\":\"hevc\",\"maxWidth\":4096,\"maxHeight\":4096,\"maxFramesPerSecond\":60}]"))
             check(icl.codec == "hevc444" && icl.streamCodec == "hevc",
                   "prefers hevc444 when hardware supports HEVC 4:4:4")
-            // Optional input capabilities ("touch", "tablet") are recorded without breaking older hellos.
-            let withDirect = try hello(receiverHello.replacingOccurrences(of: "\"scroll\"]", with: "\"scroll\",\"touch\",\"tablet\"]"))
-            check(withDirect.supportedInput.contains("touch") && withDirect.supportedInput.contains("tablet"),
-                  "records optional touch and tablet input capabilities from hello")
+            // Optional input capabilities do not change the required profile.
+            let withDirect = try hello(receiverHello.replacingOccurrences(of: "\"scroll\"]", with: "\"scroll\",\"touch\",\"tablet\",\"gesture\"]"))
+            let selected = Wire.optionalCapabilities.filter { withDirect.supportedInput.contains($0) }
+            check(Set(selected) == ["touch", "tablet", "gesture"] && !Wire.capabilities.contains("gesture"),
+                  "negotiates optional touch, tablet and gesture when offered by the receiver")
         } catch {
             check(false, "codec and input capability negotiation: \(error)")
         }
@@ -1385,6 +1390,298 @@ final class FakeVirtualKeyboard: VirtualKeyboardBackend {
         expectThrow("a wheel step cannot begin a gesture") {
             try input.handle(["type": "scroll", "dx": 0, "dy": 0, "phase": 1, "source": 1])
         }
+    }
+
+    final class GestureFixture {
+        let input: RemoteInput
+        let hid: Recorder, session: Recorder
+
+        init() {
+            // Set the observer independently of Quartz fields: macOS 27 carries
+            // phases and progress in an attached IOHIDEvent, not legacy fields.
+            let hid = Recorder(), session = Recorder(), report = DockReports()
+            self.hid = hid
+            self.session = session
+            self.report = report
+            input = RemoteInput(bounds: { CGRect(x: 0, y: 0, width: 1920, height: 1200) },
+                                sink: { hid.posted.append($0) },
+                                keyboardSink: { session.posted.append($0) },
+                                observeDockSwipe: { report.events.append($0) })
+        }
+
+        private final class DockReports { var events: [DockSwipeEvent] = [] }
+        private let report: DockReports
+        var dockSamples: [DockSwipeEvent] { report.events }
+
+        func send(_ json: String, scale: Double = 1) throws {
+            try input.handle(Wire.object(Data(json.utf8)), scrollScale: scale)
+        }
+
+        func pinch(_ fingers: Int, _ phase: Int, scale: Double = 1, angle: Double = 0) throws {
+            try send(#"{"type":"gesture","kind":"pinch","fingers":\#(fingers),"phase":\#(phase),"scale":\#(scale),"angle":\#(angle),"dx":0.0,"dy":0.0}"#)
+        }
+
+        func swipe(_ fingers: Int, _ phase: Int, dx: Double = 0, dy: Double = 0) throws {
+            try send(#"{"type":"gesture","kind":"swipe","fingers":\#(fingers),"phase":\#(phase),"dx":\#(dx),"dy":\#(dy)}"#)
+        }
+
+        func scroll(_ phase: Int, dx: Double = 0, dy: Double = 0, edge: String? = nil, scale: Double = 1) throws {
+            let suffix = edge.map { #", "edge":"\#($0)""# } ?? ""
+            try send(#"{"type":"scroll","phase":\#(phase),"source":2,"dx":\#(dx),"dy":\#(dy)\#(suffix)}"#, scale: scale)
+        }
+
+        func tap(_ fingers: Int, _ count: Int) throws {
+            try send(#"{"type":"gesture","kind":"tap","fingers":\#(fingers),"count":\#(count)}"#)
+        }
+
+        func clear() { hid.posted.removeAll(); session.posted.removeAll(); report.events.removeAll() }
+    }
+
+    static func trackpadPinchTests() {
+        let f = GestureFixture()
+        let subtype = CGEventField(rawValue: 110)!, phase = CGEventField(rawValue: 132)!
+        let magnification = CGEventField(rawValue: 113)!, rotation = CGEventField(rawValue: 114)!
+        do {
+            try f.pinch(2, 1)
+            try f.pinch(2, 2, scale: 1.02, angle: 1)
+            check(f.hid.posted.isEmpty, "pinch zoom and rotation both wait for their deadzones")
+            try f.pinch(2, 2, scale: 1.10, angle: 2.5)
+            try f.pinch(2, 2, scale: 1.21, angle: -2)
+            try f.pinch(2, 2, scale: 1.21)
+            try f.pinch(2, 3, scale: 1.21)
+            let zoom = f.hid.posted.filter { $0.getIntegerValueField(subtype) == 8 }
+            let rotate = f.hid.posted.filter { $0.getIntegerValueField(subtype) == 5 }
+            check(f.session.posted.isEmpty && f.hid.posted.count == 8 && f.hid.posted.allSatisfy { $0.type.rawValue == 29 },
+                  "pinch posts simultaneous native zoom and rotation at the HID tap")
+            let zoomDeltas = zoom.map { $0.getDoubleValueField(magnification) }
+            check(zoom.map { $0.getIntegerValueField(phase) } == [1, 2, 2, 4]
+                  && zoomDeltas.count == 4 && zoomDeltas[0] == 0 && zoomDeltas[3] == 0
+                  && abs(zoomDeltas[1] - 0.10) < 1e-6 && abs(zoomDeltas[2] - (1.21 / 1.10 - 1)) < 1e-6,
+                  "pinch magnification uses successive scale ratios and skips repeated values")
+            check(rotate.map { $0.getIntegerValueField(phase) } == [1, 2, 2, 4]
+                  && rotate.map { $0.getDoubleValueField(rotation) } == [0, -3.5, 2, 0],
+                  "rotation negates clockwise wire angles and emits the accumulated deadzone before per-frame deltas")
+            f.clear()
+            for release in [4, 0] {
+                try f.pinch(2, 1)
+                try f.pinch(2, 2, scale: 0.90, angle: 5)
+                f.clear()
+                if release == 4 { try f.pinch(2, 4, scale: 0.90) }
+                else { try f.send(#"{"type":"cancel","scope":"all"}"#) }
+                check(f.hid.posted.map { $0.getIntegerValueField(phase) } == [8, 8],
+                      "cancel \(release) ends both open pinch channels")
+                f.clear()
+                f.input.cancel()
+                try f.pinch(2, 2, scale: 1.5, angle: 12)
+                check(f.hid.posted.isEmpty, "cancel clears pinch state until another begin")
+            }
+            try f.pinch(3, 1)
+            try f.pinch(3, 2, scale: 1.2, angle: 5)
+            try f.pinch(3, 3, scale: 1.2)
+            check(f.hid.posted.isEmpty && f.session.posted.isEmpty, "three-finger pinch is a validated no-op")
+        } catch { check(false, "trackpad pinch: \(error)") }
+    }
+
+    static func dockSwipeTests() {
+        let f = GestureFixture()
+        do {
+            try f.swipe(3, 1)
+            try f.swipe(3, 2, dx: -12)
+            check(f.dockSamples.isEmpty, "swipe does not activate below two millimeters")
+            try f.swipe(3, 2, dx: -13, dy: 2)
+            try f.swipe(3, 2, dx: -50, dy: 150)
+            try f.swipe(3, 3)
+            check(f.dockSamples.map(\.motion) == [.horizontal, .horizontal, .horizontal, .horizontal]
+                  && f.dockSamples.map(\.phase) == [.began, .changed, .changed, .ended]
+                  && f.dockSamples.map(\.progress) == [0, 0.05, 0.15, 0.15]
+                  && f.dockSamples.last?.velocity == 8,
+                  "left swipe advances Spaces, holds its initial axis, and caps exit velocity")
+            let primary = f.session.posted.filter { $0.type.rawValue == 30 }
+            check(primary.count == 4 && f.hid.posted.isEmpty,
+                  "native DockSwipe CGEvents reach the session sink even without live input")
+            // The native encoding has only type 30; legacy also has type 29.
+            if f.session.posted.count == 8 {
+                let legacyPhase = CGEventField(rawValue: 132)!, progress = CGEventField(rawValue: 124)!
+                check(f.session.posted.map { $0.type.rawValue } == [30, 29, 30, 29, 30, 29, 30, 29]
+                      && primary.map { $0.getIntegerValueField(legacyPhase) } == [1, 2, 2, 4]
+                      && abs((primary.last?.getDoubleValueField(progress) ?? 0) - 0.15) < 1e-6,
+                      "legacy DockSwipe encodes phase and progress and posts its companion event")
+            } else {
+                check(f.session.posted.count == 4, "native DockSwipe needs no companion event")
+            }
+            f.clear()
+            try f.swipe(4, 1)
+            try f.swipe(4, 2, dx: 2, dy: 100)
+            f.input.cancel()
+            f.input.cancel()
+            check(f.dockSamples.map(\.motion) == [.vertical, .vertical, .vertical]
+                  && f.dockSamples.map(\.phase) == [.began, .changed, .cancelled]
+                  && f.dockSamples.map(\.progress) == [0, -0.2, -0.2],
+                  "downward four-finger swipe targets App Exposé and focus loss cancels once")
+            f.clear()
+            try f.swipe(4, 1)
+            try f.swipe(4, 2, dy: -100)
+            try f.swipe(4, 2, dy: 25)
+            try f.swipe(4, 3)
+            check(f.dockSamples.map(\.progress) == [0, 0.2, 0.15, 0.15]
+                  && f.dockSamples.last?.phase == .cancelled && (f.dockSamples.last?.velocity ?? 0) < 0,
+                  "upward swipe advances Mission Control and retreat cancels near the origin")
+            f.clear()
+            try f.swipe(5, 1)
+            try f.swipe(5, 2, dy: -180)
+            try f.swipe(5, 4)
+            check(f.session.posted.isEmpty, "five-finger swipe is a validated no-op")
+
+            for (fingers, scale, release) in [(4, 2.0, 3), (5, 0.5, 0)] {
+                f.clear()
+                try f.pinch(fingers, 1)
+                try f.pinch(fingers, 2, scale: 1.03)
+                check(f.session.posted.isEmpty, "resting \(fingers)-finger pinch does not start a DockSwipe")
+                try f.pinch(fingers, 2, scale: scale)
+                if release == 0 { f.input.cancel() }
+                else { try f.pinch(fingers, release, scale: scale) }
+                let progress = scale > 1 ? 1.2 : -1.2
+                check(f.dockSamples.map(\.progress) == [0, progress, progress]
+                      && f.dockSamples.allSatisfy { $0.motion == .scale && $0.flavor == 3 }
+                      && f.dockSamples.map(\.phase) == [.began, .changed, release == 0 ? .cancelled : .ended],
+                      "\(fingers)-finger pinch sends Dock scale with the expected Desktop/Apps direction and terminal phase")
+            }
+        } catch { check(false, "DockSwipe translation: \(error)") }
+    }
+
+    static func edgeScrollTests() {
+        let f = GestureFixture()
+        do {
+            try f.scroll(1, edge: "right", scale: 0.5)
+            try f.scroll(2, dx: 16, scale: 0.5)
+            check(f.hid.posted.isEmpty && f.session.posted.isEmpty, "right-edge scroll buffers the initial small movement in points")
+            try f.scroll(2, dx: 14, scale: 0.5)
+            try f.scroll(2, dx: 30, dy: -1, scale: 0.5)
+            try f.scroll(3, scale: 0.5)
+            check(f.dockSamples.map(\.phase) == [.began, .changed, .changed, .ended]
+                  && f.dockSamples.map(\.progress) == [0, 0.05, 0.10, 0.10]
+                  && f.dockSamples.allSatisfy { $0.motion == .fromRightEdge && $0.flavor == 1 }
+                  && f.hid.posted.isEmpty,
+                  "positive wire X from the right edge opens Notification Center without posting scroll events")
+            for wireCancel in [true, false] {
+                f.clear()
+                try f.scroll(1, edge: "right")
+                try f.scroll(2, dx: 50)
+                if wireCancel { try f.scroll(4) } else { f.input.cancel() }
+                check(f.dockSamples.map(\.phase) == [.began, .changed, .cancelled] && f.hid.posted.isEmpty,
+                      "right-edge swipe cancels \(wireCancel ? "from the wire" : "on focus loss")")
+            }
+            for (dx, dy) in [(2.0, -15.0), (-15.0, -2.0), (9.0, 9.0)] {
+                f.clear()
+                try f.scroll(1, edge: "right")
+                try f.scroll(2, dx: dx / 2, dy: dy / 2)
+                try f.scroll(2, dx: dx / 2, dy: dy / 2)
+                try f.scroll(3)
+                let scroll = f.hid.posted
+                check(f.session.posted.isEmpty && scroll.map { $0.type } == [.scrollWheel, .scrollWheel, .scrollWheel]
+                      && scroll.map { $0.getIntegerValueField(.scrollWheelEventScrollPhase) } == [1, 2, 4]
+                      && scroll.count == 3 && scroll[1].getDoubleValueField(.scrollWheelEventPointDeltaAxis1) == dy
+                      && scroll[1].getDoubleValueField(.scrollWheelEventPointDeltaAxis2) == dx,
+                      "edge motion (\(dx), \(dy)) falls back to ordinary scroll with the buffered displacement")
+            }
+            f.clear()
+            for end in [3, 4, 0] {
+                try f.scroll(1, edge: "right")
+                try f.scroll(2, dx: 0.5, dy: -4)
+                if end == 0 { f.input.cancel() } else { try f.scroll(end) }
+            }
+            check(f.session.posted.isEmpty && f.hid.posted.isEmpty, "tiny right-edge movement ends without orphan events")
+            for edge in ["left", "top", "bottom"] {
+                try f.scroll(1, edge: edge)
+                try f.scroll(3)
+            }
+            check(f.hid.posted.map { $0.getIntegerValueField(.scrollWheelEventScrollPhase) } == [1, 4, 1, 4, 1, 4],
+                  "the other three valid edges still pass through as ordinary scrolling")
+        } catch { check(false, "right-edge scroll: \(error)") }
+    }
+
+    static func gestureTapAndValidationTests() {
+        let f = GestureFixture()
+        do {
+            try f.send(#"{"type":"pointer","x":0.25,"y":0.5}"#)
+            let point = f.hid.posted.last?.location
+            f.clear()
+            try f.tap(2, 1)
+            check(point != nil && f.hid.posted.map { $0.type } == [.rightMouseDown, .rightMouseUp]
+                  && f.hid.posted.allSatisfy { $0.location == point },
+                  "two-finger tap right-clicks at the current cursor position")
+            f.clear()
+            try f.tap(2, 2)
+            check(f.hid.posted.count == 1 && f.hid.posted.first?.type.rawValue == 29
+                  && f.hid.posted.first?.getIntegerValueField(CGEventField(rawValue: 110)!) == 22,
+                  "two-finger double tap emits native Smart Zoom at the HID tap")
+            try logicalKey(f.input, 42, 0xffe1, 1)
+            f.clear()
+            try f.tap(3, 1)
+            let required: CGEventFlags = [.maskControl, .maskCommand, .maskShift]
+            check(f.hid.posted.isEmpty && f.session.posted.map { $0.type } == [.keyDown, .keyUp]
+                  && f.session.posted.allSatisfy { $0.getIntegerValueField(.keyboardEventKeycode) == 2 && $0.flags.contains(required) },
+                  "three-finger tap invokes Control-Command-D without clearing held Shift")
+            try f.send(#"{"type":"pointer","x":0.25,"y":0.5}"#)
+            check(f.hid.posted.last?.flags.intersection(required) == .maskShift && f.input.heldCount == 1,
+                  "Look Up does not leave its temporary modifiers in session state")
+            try logicalKey(f.input, 42, 0xffe1, 0, modifiers: 1)
+            f.clear()
+            for (fingers, count) in [(2, 3), (3, 2), (4, 1), (5, 1)] { try f.tap(fingers, count) }
+            for phase in [1, 3, 4] {
+                try f.send(#"{"type":"gesture","kind":"hold","fingers":1,"phase":\#(phase)}"#)
+            }
+            for state in [0, 1] {
+                try f.send(#"{"type":"gesture","kind":"press","fingers":5,"state":\#(state)}"#)
+            }
+            check(f.hid.posted.isEmpty && f.session.posted.isEmpty, "unmapped taps, holds, and presses validate without posting")
+        } catch { check(false, "trackpad tap/hold/press: \(error)") }
+
+        let invalid = [
+            #"{"type":"gesture","kind":"unknown","fingers":3,"phase":1}"#,
+            #"{"type":"gesture","kind":true}"#,
+            #"{"type":"gesture","kind":"hold","fingers":0,"phase":1}"#,
+            #"{"type":"gesture","kind":"hold","fingers":2,"phase":2}"#,
+            #"{"type":"gesture","kind":"hold","fingers":2,"phase":3,"extra":0}"#,
+            #"{"type":"gesture","kind":"tap","fingers":true,"count":1}"#,
+            #"{"type":"gesture","kind":"tap","fingers":2,"phase":1}"#,
+            #"{"type":"gesture","kind":"tap","fingers":6,"count":1}"#,
+            #"{"type":"gesture","kind":"tap","fingers":2,"count":4}"#,
+            #"{"type":"gesture","kind":"press","fingers":3,"state":1.5}"#,
+            #"{"type":"gesture","kind":"press","fingers":3,"state":2}"#,
+            #"{"type":"gesture","kind":"pinch","fingers":2,"phase":1,"scale":1.1,"angle":0,"dx":0,"dy":0}"#,
+            #"{"type":"gesture","kind":"pinch","fingers":2,"phase":2,"scale":0.009,"angle":0,"dx":0,"dy":0}"#,
+            #"{"type":"gesture","kind":"pinch","fingers":4,"phase":2,"scale":100.1,"angle":0,"dx":0,"dy":0}"#,
+            #"{"type":"gesture","kind":"pinch","fingers":2,"phase":2,"scale":1,"angle":361,"dx":0,"dy":0}"#,
+            #"{"type":"gesture","kind":"pinch","fingers":3,"phase":2,"scale":"1","angle":0,"dx":0,"dy":0}"#,
+            #"{"type":"gesture","kind":"pinch","fingers":2,"phase":3,"scale":1,"angle":1,"dx":0,"dy":0}"#,
+            #"{"type":"gesture","kind":"pinch","fingers":2,"phase":4,"scale":1,"angle":0,"dx":0,"dy":1}"#,
+            #"{"type":"gesture","kind":"swipe","fingers":2,"phase":1,"dx":0,"dy":0}"#,
+            #"{"type":"gesture","kind":"swipe","fingers":4,"phase":5,"dx":0,"dy":0}"#,
+            #"{"type":"gesture","kind":"swipe","fingers":3,"phase":1,"dx":1,"dy":0}"#,
+            #"{"type":"gesture","kind":"swipe","fingers":3,"phase":2,"dx":-16385,"dy":0}"#,
+            #"{"type":"gesture","kind":"swipe","fingers":5,"phase":2,"dx":0,"dy":false}"#,
+            #"{"type":"gesture","kind":"swipe","fingers":3,"phase":2,"dx":0}"#,
+            #"{"type":"gesture","kind":"swipe","fingers":3,"phase":2,"dx":0,"dy":0,"angle":0}"#,
+            #"{"type":"scroll","phase":1,"source":2,"dx":0,"dy":0,"edge":"Right"}"#,
+            #"{"type":"scroll","phase":1,"source":2,"dx":0,"dy":0,"edge":null}"#,
+            #"{"type":"scroll","phase":2,"source":2,"dx":0,"dy":0,"edge":"right"}"#,
+            #"{"type":"scroll","phase":3,"source":2,"dx":0,"dy":0,"edge":"left"}"#,
+            #"{"type":"scroll","phase":1,"source":1,"dx":0,"dy":0,"edge":"right"}"#,
+            #"{"type":"scroll","phase":1,"dx":0,"dy":0,"edge":"right"}"#,
+        ]
+        f.clear()
+        for json in invalid {
+            do {
+                try f.send(json)
+                check(false, "rejects malformed gesture or edge: \(json)")
+            } catch is SenderError {
+                check(true, "rejects malformed gesture or edge: \(json)")
+            } catch {
+                check(false, "expected SenderError for \(json): \(error)")
+            }
+        }
+        check(f.hid.posted.isEmpty && f.session.posted.isEmpty, "malformed gesture or edge frames post no events")
     }
 
     static func code(_ text: String) throws -> Data {

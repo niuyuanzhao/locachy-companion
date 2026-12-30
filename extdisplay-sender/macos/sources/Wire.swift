@@ -34,7 +34,7 @@ enum Wire {
     static let pskSuite: UInt16 = 0xCCAC
     static let alpn = "locachy-extdisplay-v2"
     static let capabilities = ["key", "button", "cancel", "pointer", "scroll"]
-    static let optionalCapabilities = ["touch", "tablet", "capsLock", "screenState"]
+    static let optionalCapabilities = ["touch", "tablet", "capsLock", "screenState", "gesture"]
     // Mac-authoritative Caps Lock state: {"type":"capsLockState","caps":Bool} (two keys only).
     static let capsLockStateField = "caps"
 

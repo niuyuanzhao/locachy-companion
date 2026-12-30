@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import AppKit
 import Carbon
+import Darwin
 import IOKit
 import IOKit.hidsystem
 import IOKit.pwr_mgt
@@ -699,6 +700,122 @@ final class InputCoordinator {
     }
 }
 
+// Logical DockSwipe values are independent of the macOS event encoding.
+struct DockSwipeEvent {
+    enum Motion: Int32 { case horizontal = 1, vertical = 2, scale = 3, fromRightEdge = 9 }
+    enum Phase: Int64 {
+        case began = 1, changed = 2, ended = 4, cancelled = 8
+        var isTerminal: Bool { self == .ended || self == .cancelled }
+    }
+    let motion: Motion
+    let phase: Phase
+    let progress: Double
+    let velocity: Double
+    var flavor: Int { motion == .fromRightEdge ? 1 : 3 } // Notification Center / Dock Primary
+}
+
+private struct DockSwipeBridge {
+    private typealias Create = @convention(c) (UnsafeRawPointer?, UInt32, UInt64, UInt32) -> UnsafeMutableRawPointer?
+    private typealias SetInteger = @convention(c) (UnsafeMutableRawPointer, UInt32, Int) -> Void
+    private typealias SetFloat = @convention(c) (UnsafeMutableRawPointer, UInt32, Double) -> Void
+    private typealias Append = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer) -> Void
+    private typealias SetHID = @convention(c) (UnsafeMutableRawPointer, UnsafeMutableRawPointer) -> Void
+
+    private let create: Create
+    private let setInteger: SetInteger
+    private let setFloat: SetFloat
+    private let append: Append
+    private let setHID: SetHID
+
+    private static let typeVelocity: UInt32 = 9
+    private static let typeDockSwipe: UInt32 = 23
+    private static let dockSwipeMotion = (typeDockSwipe << 16) | 1
+    private static let dockSwipeProgress = (typeDockSwipe << 16) | 2
+    private static let dockSwipeFlavor = (typeDockSwipe << 16) | 5
+    private static let velocityX = (typeVelocity << 16) | 0
+    private static let velocityY = (typeVelocity << 16) | 1
+    private static let velocityZ = (typeVelocity << 16) | 2
+    private static let phaseShift = 24
+    private static let majorVersion = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
+
+    // First use only. Successful handles stay open for the lifetime of the cached function pointers.
+    private static let shared: DockSwipeBridge? = {
+        guard majorVersion >= 27 else { return nil }
+        func resolve<T>(_ name: String, in handle: UnsafeMutableRawPointer?) -> T? {
+            guard let handle, let symbol = dlsym(handle, name) else { return nil }
+            return unsafeBitCast(symbol, to: T.self)
+        }
+        let io = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL)
+        let sky = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL)
+        let setHID: SetHID? = resolve("SLEventSetIOHIDEvent", in: sky)
+            ?? resolve("CGEventSetHIDEvent", in: UnsafeMutableRawPointer(bitPattern: -2)) // RTLD_DEFAULT
+        guard let create: Create = resolve("IOHIDEventCreate", in: io),
+              let setInteger: SetInteger = resolve("IOHIDEventSetIntegerValue", in: io),
+              let setFloat: SetFloat = resolve("IOHIDEventSetFloatValue", in: io),
+              let append: Append = resolve("IOHIDEventAppendEvent", in: io), let setHID else {
+            if let io { dlclose(io) }
+            if let sky { dlclose(sky) }
+            fputs("locachy-macos: Native DockSwipe bridge unavailable; trying legacy gesture events\n", stderr)
+            return nil
+        }
+        return DockSwipeBridge(create: create, setInteger: setInteger, setFloat: setFloat, append: append, setHID: setHID)
+    }()
+
+    private func attach(_ swipe: DockSwipeEvent, to event: CGEvent) -> Bool {
+        guard let hid = create(nil, Self.typeDockSwipe, 0, UInt32(swipe.phase.rawValue) << Self.phaseShift) else { return false }
+        defer { Unmanaged<AnyObject>.fromOpaque(hid).release() }
+        setInteger(hid, Self.dockSwipeMotion, Int(swipe.motion.rawValue))
+        setInteger(hid, Self.dockSwipeFlavor, swipe.flavor)
+        setFloat(hid, Self.dockSwipeProgress, swipe.progress)
+        if swipe.phase.isTerminal {
+            guard let velocity = create(nil, Self.typeVelocity, 0, 0) else { return false }
+            setFloat(velocity, Self.velocityX, swipe.velocity)
+            setFloat(velocity, Self.velocityY, swipe.velocity)
+            setFloat(velocity, Self.velocityZ, 0)
+            append(hid, velocity)
+            Unmanaged<AnyObject>.fromOpaque(velocity).release()
+        }
+        setHID(Unmanaged.passUnretained(event).toOpaque(), hid)
+        return true
+    }
+
+    static func makeDockSwipeEvents(_ swipe: DockSwipeEvent) -> (CGEvent, CGEvent?)? {
+        guard let event = CGEvent(source: nil) else { return nil }
+        event.type = CGEventType(rawValue: 30)!
+        if shared?.attach(swipe, to: event) == true { return (event, nil) }
+
+        // Legacy Quartz gesture fields, as used by Mac Mouse Fix's TouchSimulator.
+        // Before macOS 26, inverted scale progress and field 136 fix the pinch exit direction.
+        let inverted = majorVersion < 26 && swipe.motion == .scale
+        let progress = inverted ? -swipe.progress : swipe.progress
+        let motion = Double(swipe.motion.rawValue)
+        let encodedMotion = Double(Float(bitPattern: UInt32(swipe.motion.rawValue)))
+        let phase = Double(swipe.phase.rawValue)
+        event.setDoubleValueField(CGEventField(rawValue: 55)!, value: 30)
+        event.setDoubleValueField(CGEventField(rawValue: 110)!, value: Double(typeDockSwipe))
+        event.setDoubleValueField(CGEventField(rawValue: 132)!, value: phase)
+        event.setDoubleValueField(CGEventField(rawValue: 134)!, value: phase)
+        event.setDoubleValueField(CGEventField(rawValue: 124)!, value: progress)
+        event.setIntegerValueField(CGEventField(rawValue: 135)!, value: Int64(Float(progress).bitPattern))
+        event.setDoubleValueField(CGEventField(rawValue: 41)!, value: 33231)
+        event.setDoubleValueField(CGEventField(rawValue: 123)!, value: motion)
+        event.setDoubleValueField(CGEventField(rawValue: 165)!, value: motion)
+        event.setDoubleValueField(CGEventField(rawValue: 119)!, value: encodedMotion)
+        event.setDoubleValueField(CGEventField(rawValue: 139)!, value: encodedMotion)
+        event.setIntegerValueField(CGEventField(rawValue: 136)!, value: inverted ? 1 : 0)
+        if swipe.phase.isTerminal {
+            let velocity = inverted ? -swipe.velocity : swipe.velocity
+            event.setDoubleValueField(CGEventField(rawValue: 129)!, value: velocity)
+            event.setDoubleValueField(CGEventField(rawValue: 130)!, value: velocity)
+        }
+        let companion = CGEvent(source: nil)
+        companion?.type = CGEventType(rawValue: 29)!
+        companion?.setDoubleValueField(CGEventField(rawValue: 55)!, value: 29)
+        companion?.setDoubleValueField(CGEventField(rawValue: 41)!, value: 33231)
+        return (event, companion)
+    }
+}
+
 final class RemoteInput {
     typealias Sink = (CGEvent) -> Void
 
@@ -727,11 +844,37 @@ final class RemoteInput {
         case suppressed
     }
 
+    private struct DockSwipeTrack {
+        let motion: DockSwipeEvent.Motion
+        var progress = 0.0
+        var lastDelta = 0.0
+    }
+
+    private struct PinchTrack {
+        let fingers: Int
+        var pinchScale = 1.0
+        var pinchZoomActive = false
+        var pinchRotateActive = false
+        var pinchCumAngle = 0.0
+        var dock: DockSwipeTrack?
+    }
+
+    private struct SwipeTrack {
+        let fingers: Int
+        var x = 0.0, y = 0.0
+        var dock: DockSwipeTrack?
+    }
+
+    private enum EdgeScroll {
+        case none, pending(x: Double, y: Double), dock(DockSwipeTrack)
+    }
+
     private var bounds: () -> CGRect
     private var displays: () -> [CGRect]
     private let live: Bool
     private let sink: Sink
     private let keyboardSink: Sink
+    private let observeDockSwipe: ((DockSwipeEvent) -> Void)?
     private let now: () -> TimeInterval
     private let timerQueue: DispatchQueue
     private let coordinator: InputCoordinator
@@ -752,6 +895,9 @@ final class RemoteInput {
     private var pointerDeltaRemY = 0.0
     private var scrollX = 0.0, scrollY = 0.0
     private var scrollActive = false
+    private var edgeScroll = EdgeScroll.none
+    private var pinch: PinchTrack?
+    private var swipe: SwipeTrack?
     private var lastClickTime = [Int: TimeInterval]()
     private var lastClickPoint = [Int: CGPoint]()
     private var clickCounts = [Int: Int64]()
@@ -838,6 +984,7 @@ final class RemoteInput {
             guard AXIsProcessTrusted() else { return }
             event.post(tap: .cgSessionEventTap)
         }
+        observeDockSwipe = nil
     }
     // Unit tests create CGEvents but never post, query a display or request TCC.
     init(bounds: @escaping () -> CGRect,
@@ -845,7 +992,9 @@ final class RemoteInput {
          sink: @escaping Sink,
          virtualKeyboard: VirtualKeyboardBackend? = nil,
          coordinator: InputCoordinator? = nil,
-         capsSyncNegotiated: Bool = false) {
+         capsSyncNegotiated: Bool = false,
+         keyboardSink: Sink? = nil,
+         observeDockSwipe: ((DockSwipeEvent) -> Void)? = nil) {
         let coord = coordinator ?? InputCoordinator(live: false, virtualKeyboard: virtualKeyboard)
         self.coordinator = coord
         let reg = coord.registerSession()
@@ -858,12 +1007,14 @@ final class RemoteInput {
         self.now = now
         self.timerQueue = .main
         self.sink = sink
-        self.keyboardSink = sink
+        self.keyboardSink = keyboardSink ?? sink
+        self.observeDockSwipe = observeDockSwipe
     }
 
     func detach() {
         guard !detached else { return }
         detached = true
+        cancelTrackpadGestures()
         disarmLongPress()
         let hadHid = !heldHid.isEmpty
         heldHid.removeAll()
@@ -999,6 +1150,12 @@ final class RemoteInput {
         lastClickTime[button] = currentTime
         lastClickPoint[button] = point
         return count
+    }
+
+    private func cursorPoint(fallback: CGPoint) -> CGPoint {
+        if live, let current = CGEvent(source: nil)?.location { lastPoint = current }
+        if !hasLastPoint { lastPoint = fallback }
+        return lastPoint
     }
 
     private func mouse(_ button: Int, _ down: Bool, at point: CGPoint, cancelled: Bool = false, maxClickRadius: Double = 4) {
@@ -1682,6 +1839,261 @@ final class RemoteInput {
         }
     }
 
+    // MARK: - Trackpad Gestures
+
+    private func postGesture(subtype: Int64, phase: DockSwipeEvent.Phase? = nil,
+                             field: UInt32 = 113, delta: Double = 0) {
+        guard let event = CGEvent(source: nil) else { return }
+        event.type = CGEventType(rawValue: 29)!
+        event.setIntegerValueField(CGEventField(rawValue: 110)!, value: subtype)
+        if let phase {
+            event.setIntegerValueField(CGEventField(rawValue: 132)!, value: phase.rawValue)
+            event.setDoubleValueField(CGEventField(rawValue: field)!, value: delta)
+        }
+        sink(event)
+    }
+
+    private func postDockSwipe(_ motion: DockSwipeEvent.Motion, _ phase: DockSwipeEvent.Phase,
+                               progress: Double, velocity: Double = 0) {
+        let sample = DockSwipeEvent(motion: motion, phase: phase, progress: progress, velocity: velocity)
+        guard let (event, companion) = DockSwipeBridge.makeDockSwipeEvents(sample) else { return }
+        observeDockSwipe?(sample)
+        keyboardSink(event)
+        if let companion { keyboardSink(companion) }
+    }
+
+    private func updateDockSwipe(_ dock: DockSwipeTrack?, motion: DockSwipeEvent.Motion,
+                                 progress: Double) -> DockSwipeTrack {
+        if dock == nil { postDockSwipe(motion, .began, progress: 0) }
+        let previous = dock?.progress ?? 0
+        postDockSwipe(motion, .changed, progress: progress)
+        return DockSwipeTrack(motion: motion, progress: progress, lastDelta: progress - previous)
+    }
+
+    private func endDockSwipe(_ dock: DockSwipeTrack?, phase: DockSwipeEvent.Phase) {
+        guard let dock else { return }
+        let retreating = dock.lastDelta * dock.progress < 0 && abs(dock.progress) < 0.25
+        let endPhase: DockSwipeEvent.Phase = phase == .ended && retreating &&
+            (dock.motion == .horizontal || dock.motion == .vertical) ? .cancelled : phase
+        // One input frame's normalized displacement supplies the exit speed without polling.
+        let velocity = min(8, max(-8, dock.lastDelta * 100))
+        postDockSwipe(dock.motion, endPhase, progress: dock.progress, velocity: velocity)
+    }
+
+    private func endPinch(_ phase: DockSwipeEvent.Phase) {
+        guard let track = pinch else { return }
+        pinch = nil
+        if track.pinchZoomActive { postGesture(subtype: 8, phase: phase) }
+        if track.pinchRotateActive { postGesture(subtype: 5, phase: phase, field: 114) }
+        endDockSwipe(track.dock, phase: phase)
+    }
+
+    private func updatePinch(_ track: inout PinchTrack, scale: Double, angle: Double) {
+        if track.fingers >= 4 {
+            if track.dock != nil || scale <= 0.96 || scale >= 1.04 {
+                track.dock = updateDockSwipe(track.dock, motion: .scale, progress: log2(scale) * 1.2)
+            }
+            return
+        }
+        if track.pinchZoomActive || scale <= 0.975 || scale >= 1.025 {
+            if !track.pinchZoomActive {
+                track.pinchZoomActive = true
+                postGesture(subtype: 8, phase: .began)
+            }
+            let delta = scale / track.pinchScale - 1
+            track.pinchScale = scale
+            if delta != 0 { postGesture(subtype: 8, phase: .changed, delta: delta) }
+        }
+        track.pinchCumAngle -= angle // On the wire clockwise is positive; in Quartz it is negative.
+        if track.pinchRotateActive || abs(track.pinchCumAngle) >= 3 {
+            if !track.pinchRotateActive {
+                track.pinchRotateActive = true
+                postGesture(subtype: 5, phase: .began, field: 114)
+            }
+            if track.pinchCumAngle != 0 {
+                postGesture(subtype: 5, phase: .changed, field: 114, delta: track.pinchCumAngle)
+            }
+            track.pinchCumAngle = 0
+        }
+    }
+
+    @discardableResult
+    private func endEdgeScroll(_ phase: DockSwipeEvent.Phase) -> Bool {
+        defer { edgeScroll = .none }
+        switch edgeScroll {
+        case .none: return false
+        case .pending: return true
+        case .dock(let track):
+            endDockSwipe(track, phase: phase)
+            return true
+        }
+    }
+
+    private func cancelTrackpadGestures() {
+        endPinch(.cancelled)
+        endDockSwipe(swipe?.dock, phase: .cancelled)
+        swipe = nil
+        endEdgeScroll(.cancelled)
+    }
+
+    private func handleGesture(_ object: [String: Any]) throws {
+        // Counting the keys in addition to requiring each named field rejects all extras.
+        switch object["kind"] as? String {
+        case "pinch", "swipe":
+            let isPinch = object["kind"] as? String == "pinch"
+            guard object.count == (isPinch ? 8 : 6) else { throw SenderError("Invalid gesture fields") }
+            let fingers = try Wire.integer(object, "fingers", (isPinch ? 2 : 3)...5)
+            let phase = try Wire.integer(object, "phase", 1...4)
+            let dx = try Wire.number(object, "dx", -16384...16384)
+            let dy = try Wire.number(object, "dy", -16384...16384)
+            guard phase == 2 || (dx == 0 && dy == 0) else { throw SenderError("Invalid gesture translation") }
+            let endPhase: DockSwipeEvent.Phase = phase == 3 ? .ended : .cancelled
+            if isPinch {
+                let scale = try Wire.number(object, "scale", 0.01...100)
+                let angle = try Wire.number(object, "angle", -360...360)
+                guard (phase != 1 || scale == 1), (phase == 2 || angle == 0) else {
+                    throw SenderError("Invalid pinch scale or angle for its phase")
+                }
+                guard fingers != 3 else { return }
+                if phase == 1 {
+                    endPinch(.cancelled)
+                    pinch = PinchTrack(fingers: fingers)
+                } else if var track = pinch, track.fingers == fingers {
+                    if phase == 2 {
+                        updatePinch(&track, scale: scale, angle: angle)
+                        pinch = track
+                    } else {
+                        endPinch(endPhase)
+                    }
+                }
+            } else {
+                guard fingers != 5 else { return }
+                if phase == 1 {
+                    endDockSwipe(swipe?.dock, phase: .cancelled)
+                    swipe = SwipeTrack(fingers: fingers)
+                } else if var track = swipe, track.fingers == fingers {
+                    if phase == 2 {
+                        track.x += dx; track.y += dy
+                        // Preserve the first axis even if later motion is mostly across it.
+                        if track.dock != nil || hypot(track.x, track.y) >= 20 {
+                            let motion = track.dock?.motion ?? (abs(track.x) >= abs(track.y) ? .horizontal : .vertical)
+                            let progress = -(motion == .horizontal ? track.x : track.y) / 500
+                            track.dock = updateDockSwipe(track.dock, motion: motion, progress: progress)
+                        }
+                        swipe = track
+                    } else {
+                        swipe = nil
+                        endDockSwipe(track.dock, phase: endPhase)
+                    }
+                }
+            }
+        case "hold":
+            guard object.count == 4 else { throw SenderError("Invalid hold fields") }
+            _ = try Wire.integer(object, "fingers", 1...5)
+            guard try Wire.integer(object, "phase", 1...4) != 2 else { throw SenderError("Invalid hold phase") }
+        case "tap":
+            guard object.count == 4 else { throw SenderError("Invalid tap fields") }
+            let fingers = try Wire.integer(object, "fingers", 2...5)
+            let count = try Wire.integer(object, "count", 1...3)
+            switch (fingers, count) {
+            case (2, 1):
+                let p = cursorPoint(fallback: lastPoint)
+                // Do not let a transient click release a button held by another session.
+                if !coordinator.globalPressedButtons().contains(273) {
+                    mouse(273, true, at: p)
+                    mouse(273, false, at: p)
+                }
+            case (2, 2): postGesture(subtype: 22)
+            case (3, 1):
+                let lookupFlags = flags.union([.maskControl, .maskCommand])
+                let key = MappedKey(code: 2, text: nil, flags: lookupFlags) // ANSI D
+                postKey(key, down: true, flags: lookupFlags)
+                postKey(key, down: false, flags: lookupFlags)
+            default: break
+            }
+        case "press":
+            guard object.count == 4 else { throw SenderError("Invalid press fields") }
+            _ = try Wire.integer(object, "fingers", 3...5)
+            _ = try Wire.integer(object, "state", 0...1)
+        default: throw SenderError("Invalid gesture kind")
+        }
+    }
+
+    private func handleScroll(_ object: [String: Any], scale: Double) throws {
+        guard scale.isFinite, scale > 0, scale <= 4 else { throw SenderError("Invalid scroll scale") }
+        // No phase/source is upstream OpenDisplay's plain discrete scroll.
+        let phase = object["phase"] == nil ? 0 : try Wire.integer(object, "phase", 0...4)
+        let origin = object["source"] == nil ? 0 : try Wire.integer(object, "source", 0...4)
+        let rawX = try Wire.number(object, "dx", -16384...16384)
+        let rawY = try Wire.number(object, "dy", -16384...16384)
+        guard phase == 0 || phase == 2 || (rawX == 0 && rawY == 0) else {
+            throw SenderError("Scroll begin/end/cancel must carry zero deltas")
+        }
+        let edge = object["edge"]
+        if let edge {
+            guard phase == 1, origin == 2, let edge = edge as? String,
+                  edge == "left" || edge == "right" || edge == "top" || edge == "bottom" else {
+                throw SenderError("Invalid scroll edge: expected an edge on finger scroll begin")
+            }
+        }
+        let wheel = origin == 1
+        guard !wheel || phase == 0 || phase == 2 else {
+            throw SenderError("A wheel step carries no gesture begin, end or cancel")
+        }
+        _ = try activeVirtualBounds()
+        let dx = rawX * scale, dy = rawY * scale
+        if origin == 2 {
+            switch phase {
+            case 1:
+                endEdgeScroll(.cancelled)
+                if edge as? String == "right" {
+                    if scrollActive { emitRemoteScroll(phase: 8, continuous: 1) }
+                    edgeScroll = .pending(x: 0, y: 0)
+                    return
+                }
+            case 2:
+                switch edgeScroll {
+                case .pending(let x, let y):
+                    let accX = x + dx, accY = y + dy
+                    guard hypot(accX, accY) >= 12 else {
+                        edgeScroll = .pending(x: accX, y: accY)
+                        return
+                    }
+                    // LOCachy sends positive scroll X when fingers slide left.
+                    if accX > 0 && abs(accX) > abs(accY) {
+                        edgeScroll = .dock(updateDockSwipe(nil, motion: .fromRightEdge, progress: accX / 300))
+                    } else {
+                        edgeScroll = .none
+                        emitRemoteScroll(phase: 1, continuous: 1)
+                        emitRemoteScroll(dx: accX, dy: accY, phase: 2, continuous: 1)
+                    }
+                    return
+                case .dock(let previous):
+                    edgeScroll = .dock(updateDockSwipe(previous, motion: .fromRightEdge,
+                                                        progress: previous.progress + dx / 300))
+                    return
+                case .none: break
+                }
+            case 3, 4:
+                if endEdgeScroll(phase == 3 ? .ended : .cancelled) { return }
+            default: break
+            }
+        }
+        // Wheel updates carry no CGScrollPhase. Continuous input uses bit flags.
+        let cgPhase: Int64 = wheel ? 0 : (phase <= 2 ? Int64(phase) : Int64(1 << (phase - 1)))
+        let continuous: Int64 = wheel || (phase == 0 && origin == 0) ? 0 : 1
+        emitRemoteScroll(dx: dx, dy: dy, phase: cgPhase, continuous: continuous)
+    }
+
+    private func emitRemoteScroll(dx: Double = 0, dy: Double = 0, phase: Int64, continuous: Int64) {
+        scrollX += dx; scrollY += dy
+        let x = scrollX.rounded(.towardZero), y = scrollY.rounded(.towardZero)
+        scrollX -= x; scrollY -= y
+        postScroll(wheelX: Int32(x), wheelY: Int32(y), pointX: dx, pointY: dy, phase: phase, continuous: continuous)
+        if phase == 1 { scrollActive = true }
+        if phase == 4 || phase == 8 { scrollActive = false; scrollX = 0; scrollY = 0 }
+    }
+
     // MARK: - Dispatch
 
     func handle(_ object: [String: Any], scrollScale: Double = 1) throws {
@@ -1872,16 +2284,12 @@ final class RemoteInput {
             }
         case "button":
             let button = try Wire.integer(object, "button", 272...274), down = try Wire.integer(object, "state", 0...1) == 1
-            let mapped = try point(object)
-            if !hasLastPoint {
-                hasLastPoint = true
-                lastPoint = live ? (CGEvent(source: nil)?.location ?? mapped) : mapped
-            } else if live, let current = CGEvent(source: nil)?.location {
-                lastPoint = current
-            }
+            let p = cursorPoint(fallback: try point(object))
             if coordinator.setButton(button, down: down, sessionID: sessionID) {
-                mouse(button, down, at: lastPoint)
+                mouse(button, down, at: p)
             }
+        case "gesture":
+            try handleGesture(object)
         case "tablet":
             try handleTablet(object)
         case "touch":
@@ -1920,36 +2328,7 @@ final class RemoteInput {
                 }
             }
         case "scroll":
-            guard scrollScale.isFinite, scrollScale > 0, scrollScale <= 4 else { throw SenderError("Invalid scroll scale") }
-            // Receiver phase: 0 none (discrete), 1 begin, 2 update, 3 end,
-            // 4 cancel. Absent phase/source is upstream OpenDisplay's plain
-            // discrete scroll. Mapped explicitly to CGScrollPhase bits.
-            let phase = object["phase"] == nil ? 0 : try Wire.integer(object, "phase", 0...4)
-            let origin = object["source"] == nil ? 0 : try Wire.integer(object, "source", 0...4)
-            let rawX = try Wire.number(object, "dx", -16384...16384)
-            let rawY = try Wire.number(object, "dy", -16384...16384)
-            guard [1, 3, 4].contains(phase) ? (rawX == 0 && rawY == 0) : true else {
-                throw SenderError("Scroll begin/end/cancel must carry zero deltas")
-            }
-            // The receiver sends wheel steps (source 1) as phase 2 with deltas
-            // and never brackets them with begin/end. A wheel step is a plain
-            // non-continuous wheel event with no gesture phase; a gesture phase
-            // without a begin would look like a broken trackpad gesture.
-            let wheel = origin == 1
-            if wheel && phase != 0 && phase != 2 {
-                throw SenderError("A wheel step carries no gesture begin, end or cancel")
-            }
-            let cgPhase: Int64 = wheel ? 0 : [0: 0, 1: 1, 2: 2, 3: 4, 4: 8][phase]!
-            let continuous: Int64 = wheel || (phase == 0 && origin == 0) ? 0 : 1
-            let rect = try activeVirtualBounds()
-            guard rect.width > 0 else { throw SenderError("Virtual display is unavailable") }
-            let dx = rawX * scrollScale, dy = rawY * scrollScale
-            scrollX += dx; scrollY += dy
-            let x = scrollX.rounded(.towardZero), y = scrollY.rounded(.towardZero)
-            scrollX -= x; scrollY -= y
-            postScroll(wheelX: Int32(x), wheelY: Int32(y), pointX: dx, pointY: dy, phase: cgPhase, continuous: continuous)
-            if !wheel && phase == 1 { scrollActive = true }
-            if phase == 3 || phase == 4 { scrollActive = false; scrollX = 0; scrollY = 0 }
+            try handleScroll(object, scale: scrollScale)
         case "cancel":
             guard object["scope"] as? String == "all" else { throw SenderError("Invalid cancel scope") }
             cancel()
@@ -1975,8 +2354,8 @@ final class RemoteInput {
     func cancel() {
         // End an open scroll gesture first so the target does not keep a
         // phantom trackpad gesture alive after focus loss or teardown.
-        if scrollActive { postScroll(wheelX: 0, wheelY: 0, pointX: 0, pointY: 0, phase: 8, continuous: 1) }
-        scrollActive = false
+        if scrollActive { emitRemoteScroll(phase: 8, continuous: 1) }
+        cancelTrackpadGestures()
         cancelTouch(fromTouchCancel: false)
         releaseHeldTabletInputs(at: lastPoint, cancelled: true)
         if tabletInProximity {

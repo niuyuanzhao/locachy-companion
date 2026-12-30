@@ -74,7 +74,7 @@ struct Options {
 @available(macOS 14.0, *)
 final class Sender {
     private static let inputTypes: Set<String> = [
-        "key", "pointer", "button", "scroll", "cancel", "touch", "tablet", "capsLockToggle", "capsLockState"
+        "key", "pointer", "button", "scroll", "cancel", "touch", "tablet", "gesture", "capsLockToggle", "capsLockState"
     ]
     private let endpoint: ReceiverEndpoint
     private let transport: SecureTransport
