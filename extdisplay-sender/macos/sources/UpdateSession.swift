@@ -46,6 +46,25 @@ struct UpdateHostState: Decodable, Equatable, Sendable {
         return state
     }
 
+    static func formatBlockers(_ raw: String) -> String {
+        raw.split(separator: ",").map { item -> String in
+            guard let colon = item.firstIndex(of: ":") else { return String(item) }
+            let name = item[item.index(after: colon)...]
+            switch item[..<colon] {
+            case "job": return name.isEmpty ? "a system job" : "system job \(name)"
+            case "handover": return name.isEmpty ? "a screen handover" : "screen handover (\(name))"
+            case "lock": return name.isEmpty ? "the lock screen" : "lock screen (\(name))"
+            case "program": return name.isEmpty ? "a program" : "program \(name)"
+            case "container": return name.isEmpty ? "a container" : "container \(name)"
+            case "ssh": return name.isEmpty ? "an SSH session" : "SSH session (\(name))"
+            case "compute": return name.isEmpty ? "a compute environment" : "compute environment \(name)"
+            default: return String(item)
+            }
+        }.joined(separator: ", ")
+    }
+
+    var formattedBlockers: String { Self.formatBlockers(blockers) }
+
     var canStartUpdate: Bool {
         switch phase {
         case .idle, .appliedLive, .failed, .restartNeeded: return !canCancel

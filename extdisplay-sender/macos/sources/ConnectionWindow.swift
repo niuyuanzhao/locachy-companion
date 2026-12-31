@@ -707,8 +707,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 sound.state = row.playsSound ? .on : .off
                 submenu.addItem(sound)
             }
-            if let session = row.update, (row.updateAction != nil || row.canRestartConnection) {
-                if submenu.numberOfItems > 0 { submenu.addItem(.separator()) }
+            if let session = row.update {
+                var blockers = ""
+                if let state = session.readyState, state.phase == .restartNeeded || state.phase == .appliedLive {
+                    blockers = state.formattedBlockers
+                }
                 var actions: [(String, UpdateAction)] = []
                 if let action = row.updateAction {
                     actions.append((action.title, action))
@@ -716,6 +719,14 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 }
                 if row.canRestartConnection && row.updateAction != .reload {
                     actions.append(("Restart Connection", .reload))
+                }
+                if (!actions.isEmpty || !blockers.isEmpty) && submenu.numberOfItems > 0 {
+                    submenu.addItem(.separator())
+                }
+                if !blockers.isEmpty {
+                    let waiting = NSMenuItem(title: "Waiting for: \(blockers)", action: nil, keyEquivalent: "")
+                    waiting.isEnabled = false
+                    submenu.addItem(waiting)
                 }
                 for (title, action) in actions {
                     let item = NSMenuItem(title: title, action: #selector(menuUpdatePressed(_:)), keyEquivalent: "")
@@ -932,8 +943,9 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let state = item.update?.readyState
             cell.stringValue = item.updateStatus
             cell.textColor = state?.phase == .failed ? .systemRed : .secondaryLabelColor
-            var details = [item.updateError, state?.summary, state?.detail].compactMap { $0 }.filter { !$0.isEmpty }
+            var details = [item.updateError, state?.summary].compactMap { $0 }.filter { !$0.isEmpty }
             if let state {
+                if !state.detail.isEmpty && state.detail != state.blockers { details.append(state.detail) }
                 if state.locked { details.append("The receiver is locked.") }
                 if !state.stalePrograms.isEmpty { details.append("Programs still using old files: \(state.stalePrograms)") }
                 if !state.restartWhy.isEmpty { details.append("Restart reason: \(state.restartWhy)") }
@@ -942,7 +954,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     let how = state.methodReason.isEmpty ? state.method : "\(state.method) (\(state.methodReason))"
                     details.append("Restart method: \(how)")
                 }
-                if !state.blockers.isEmpty && state.detail != state.blockers { details.append("Waiting for: \(state.blockers)") }
+                let blockers = state.formattedBlockers
+                if !blockers.isEmpty { details.append("Waiting for: \(blockers)") }
             }
             cell.toolTip = details.isEmpty ? nil : details.joined(separator: "\n")
         } else {

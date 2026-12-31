@@ -44,6 +44,22 @@ enum ConnectionTests {
         check(state?.trustCommand == trust && state?.trustKeys.first?.fingerprint == fingerprint
               && state?.choices.first?.options == ["pkg", "other"] && state?.choices.first?.command == provider,
               "decodes the complete trust and provider details without modifying host commands")
+        for (raw, formatted) in [
+            ("", ""),
+            ("compute:env-dev (1 SSH; GPU active),ssh:sessions,program:term,job:,tunnel:x",
+             "compute environment env-dev (1 SSH; GPU active), SSH session (sessions), program term, a system job, tunnel:x"),
+            ("compute:env-dev (4 detached)", "compute environment env-dev (4 detached)"),
+            ("program:foot,,compute:vm-a", "program foot, compute environment vm-a"),
+            ("job:update,handover:screen,lock:seat0,container:vm:dev,unknown blocker",
+             "system job update, screen handover (screen), lock screen (seat0), container vm:dev, unknown blocker"),
+            ("handover:,lock:,program:,container:,ssh:,compute:",
+             "a screen handover, the lock screen, a program, a container, an SSH session, a compute environment"),
+        ] {
+            var changed = fields
+            changed["blockers"] = raw
+            check(UpdateHostState.formatBlockers(raw) == formatted, "formats blockers \(raw.debugDescription)")
+            check(decode(changed)?.formattedBlockers == formatted, "formats decoded blockers \(raw.debugDescription)")
+        }
         for (phase, canStart) in [("idle", true), ("checking", false), ("queued", false), ("downloading", false),
                                   ("building", false), ("applying", false), ("trust_needed", false), ("choices_needed", false),
                                   ("applied_live", true), ("reconnect_to_apply", false), ("restart_needed", true), ("failed", true)] {
