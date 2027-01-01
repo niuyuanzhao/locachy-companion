@@ -39,6 +39,15 @@ struct UpdateHostState: Decodable, Equatable, Sendable {
     let trustCommand: String
     let trustKeys: [TrustKey]
     let choices: [Choice]
+    private let logCapability: Bool?
+
+    private enum CodingKeys: String, CodingKey {
+        case type, phase, summary, detail, locked, pendingCount, canReload, canCancel, stalePrograms
+        case restartWhy, kernel, method, methodReason, blockers, trustCommand, trustKeys, choices
+        case logCapability = "canLog"
+    }
+
+    var canLog: Bool { logCapability == true }
 
     static func parse(_ payload: Data) throws -> Self {
         let state = try JSONDecoder().decode(Self.self, from: payload)
@@ -93,17 +102,33 @@ struct UpdateHostState: Decodable, Equatable, Sendable {
     }
 }
 
+struct UpdateLogFrame: Decodable, Equatable, Sendable {
+    private let type: String
+    let job: UInt64
+    let start: Bool
+    let text: String
+
+    static func parse(_ payload: Data) throws -> Self {
+        let frame = try JSONDecoder().decode(Self.self, from: payload)
+        guard frame.type == "log" else { throw SenderError("Invalid update log") }
+        return frame
+    }
+}
+
 // Like ViewSession, lifecycle and UI callbacks are confined to the main queue.
 final class UpdateSession {
     enum Redial: Equatable, Sendable { case reload }
 
     var onState: ((UpdateHostState) -> Void)?
+    var onLog: ((_ start: Bool, _ text: String) -> Void)?
     var onReloading: (() -> Void)?
     var onEnd: ((_ reason: String, _ authFailed: Bool, _ refusal: UpdateRefusal?, _ redial: Redial?) -> Void)?
     private(set) var state: UpdateHostState?
     private(set) var reloading = false
     private let transport: SecureTransport
     private var accepted = false
+    private enum LogFollow { case off, waitingForStart, streaming }
+    private var logFollow = LogFollow.off
     private var refusal: UpdateRefusal?
     private var ended = false
 
@@ -112,6 +137,7 @@ final class UpdateSession {
         transport.onUpdate = { [weak self] event, payload in
             // Decode on the connection queue, then deliver only typed values to the main queue.
             let state = event == .state ? try UpdateHostState.parse(payload) : nil
+            let log = event == .log ? try UpdateLogFrame.parse(payload) : nil
             DispatchQueue.main.async {
                 guard let self, !self.ended else { return }
                 switch event {
@@ -121,7 +147,12 @@ final class UpdateSession {
                 case .state:
                     guard !self.reloading, let state, state != self.state else { return }
                     self.state = state
+                    if !state.canLog { self.logFollow = .off }
                     self.onState?(state)
+                case .log:
+                    guard self.logFollow != .off, let log, log.start || self.logFollow == .streaming else { return }
+                    self.logFollow = .streaming
+                    self.onLog?(log.start, log.text)
                 case .reloading:
                     guard !self.reloading else { return }
                     self.reloading = true
@@ -158,6 +189,11 @@ final class UpdateSession {
     }
     func cancel() { if readyState?.canCancel == true { send(.cancel) } }
     func reload() { if readyState?.canReload == true { send(.reload) } }
+    func follow(_ on: Bool) {
+        guard readyState?.canLog == true, on != (logFollow != .off) else { return }
+        logFollow = on ? .waitingForStart : .off
+        transport.sendObject(["type": "log", "follow": on])
+    }
 
     private enum Command: String { case status, check, update, cancel, reload }
     private func send(_ command: Command) {

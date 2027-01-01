@@ -484,11 +484,14 @@ enum ProtocolTests {
         check(session == .askingUpdate && !session.isActive && !session.keepsAlive,
               "update control starts in the lobby without keepalive or commands")
         expectThrow("rejects update state before acceptance") { _ = try session.receiveUpdate(["type": "state"]) }
+        let log: [String: Any] = ["type": "log", "job": 1, "start": true, "text": ""]
+        expectThrow("rejects update log before acceptance") { _ = try session.receiveUpdate(log) }
         expectThrow("rejects reloading before acceptance") { _ = try session.receiveUpdate(["type": "reloading"]) }
         expectThrow("rejects updating with extra fields") { _ = try session.receiveUpdate(["type": "updating", "ready": true]) }
         check((try? session.receiveUpdate(["type": "updating"])) == .accepted && session == .updating
               && session.isActive && !session.keepsAlive, "accepted update control carries commands without application pings")
         check((try? session.receiveUpdate(["type": "state"])) == .state, "routes an authenticated state push to the update parser")
+        check((try? session.receiveUpdate(log)) == .log, "routes an authenticated log push to the update parser")
         check((try? session.receiveUpdate(["type": "reloading"])) == .reloading, "routes the clean reload notice")
         check((try? session.receiveUpdate(["type": "closing"])) == .refused(.closing) && session == .ended,
               "closing terminates an accepted update channel")

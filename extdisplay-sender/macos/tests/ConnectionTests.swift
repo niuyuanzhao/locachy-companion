@@ -38,6 +38,14 @@ enum ConnectionTests {
             try? UpdateHostState.parse(Wire.json(fields))
         }
         let state = decode(fields)
+        check(state?.canLog == false, "an older host does not advertise log output")
+        var logging = fields
+        logging["canLog"] = true
+        check(decode(logging)?.canLog == true, "a host can advertise log output")
+        logging["canLog"] = false
+        check(decode(logging)?.canLog == false, "a host can explicitly disable log output")
+        logging["canLog"] = 1
+        check(decode(logging) == nil, "log capability must be a boolean")
         check(state?.canStartUpdate == true && state?.canReload == true && state?.locked == true
               && state?.summary == "Ready to check for updates" && state?.blockers == "program:term",
               "an authorized idle host may check, update, and fast-reload without a cached plan")
@@ -82,8 +90,50 @@ enum ConnectionTests {
         }
     }
 
+    static func updateOutputTests() {
+        func frame(_ fields: [String: Any]) -> UpdateLogFrame? { try? UpdateLogFrame.parse(Wire.json(fields)) }
+        let first = frame(["type": "log", "job": 0, "start": true, "text": ""])
+        check(first?.job == 0 && first?.start == true && first?.text == "", "accepts the empty initial log")
+        let raw = "\u{1b}[31m检测\rChecking\r\nPartial line"
+        let fields: [String: Any] = ["type": "log", "job": 2, "start": false, "text": raw]
+        let next = frame(fields)
+        check(next?.job == 2 && next?.start == false && next?.text == raw, "decodes raw UTF-8 log text from the next job")
+        for (key, value) in [("job", -1), ("job", true), ("start", 1), ("text", 2), ("type", "state"), ("text", NSNull())] as [(String, Any)] {
+            var invalid = fields
+            invalid[key] = value
+            check(frame(invalid) == nil, "rejects invalid log frame field \(key)")
+        }
+
+        var output = UpdateOutputText()
+        let text = NSMutableString(string: "")
+        func append(_ chunk: String) -> String {
+            let edit = output.consume(chunk)
+            text.replaceCharacters(in: NSRange(location: text.length - edit.removeTail, length: edit.removeTail), with: edit.append)
+            if output.needsTrim {
+                let drop = output.discardPrefix(in: text)
+                text.deleteCharacters(in: NSRange(location: 0, length: drop))
+            }
+            return text as String
+        }
+        check(append("Installing 🖥\r") == "Installing 🖥" && append("Done\rShort") == "Short",
+              "redraw replaces the current line, including earlier chunks and multibyte characters")
+        check(append("\r") == "Short" && append("\nnext\r\n") == "Short\nnext\n",
+              "CRLF is a newline whether or not split between chunks")
+        check(append("\u{1b}[3") == "Short\nnext\n" && append("1mred\u{1b}[0m") == "Short\nnext\nred",
+              "drops a CSI escape sequence split between chunks")
+        check(append("\u{1b}]8;;https://example.invalid\u{1b}") == "Short\nnext\nred" && append("\\ link\u{1b}]8;;\u{7}") == "Short\nnext\nred link",
+              "drops an OSC string and its split terminator")
+        output = UpdateOutputText(limit: 8)
+        text.setString("")
+        check(append("甲\nbb\ncc") == "bb\ncc" && append("c\ndd") == "ccc\ndd",
+              "enforces the UTF-8 limit by trimming whole lines from the start")
+        check(append("123456789") == "" && append("suffix") == "" && append("\nnew") == "new",
+              "drops an entire oversized line even when split across chunks")
+    }
+
     static func main() {
         updateStateTests()
+        updateOutputTests()
         let physical = [interface("wiredA", 4), interface("wiredB", 7), interface("wifi", 8)]
         let one = LinkInterfaces.classify(physical, thunderbolt: ["wiredA"], members: [:])
         check(one.links == [CableLink(name: "wiredA", index: 4, bridged: false)], "accepts only the verified Thunderbolt IP driver, not ordinary wired or Wi-Fi")
@@ -525,7 +575,7 @@ enum ConnectionTests {
                     check(dial(second, now: 10) == .now, "dials the offer that follows at once")
                     check(dial(view, on: false, now: 20) == .no && dial(view, now: 20) == .now,
                           "a view closed while it showed the picture, which is the switch, stays closed until it is switched on")
-                    // Send mode: dialed whatever the switch says, until the person closes the picture.
+                    // Send mode: dialed only for a click, whatever the switch says.
                     func sendMode(_ name: String, wireless: Bool = false) -> ReceiverChoice {
                         ReceiverChoice(name: name, link: lanLink, address: "fe80::2", port: DiscoveryProfile.port, credential: .paired(peer),
                                        wireless: wireless, role: .view, asksNow: true)
@@ -534,24 +584,29 @@ enum ConnectionTests {
                     let next = sendMode("LOCachy-8899aabbccddeeff")
                     check(opening.opening == wireless.opening && opening.opening != next.opening && opening.opening == opening.name,
                           "the wired and the wireless offer of one opening of the mode are one opening")
-                    check(dial(opening, on: false, now: 40) == .now && dial(opening, now: 40) == .now
+                    check(dial(opening, on: false, now: 40) == .no && dial(opening, now: 40) == .no,
+                          "a computer that enters send mode opens nothing here, with the switch off and on")
+                    policy.ask(opening.sessionKey, offers: [opening])
+                    check(dial(opening, on: false, now: 40) == .now && dial(wireless, on: false, now: 40) == .now
                           && dial(opening, on: false, refused: true, now: 40) == .no,
-                          "a computer in send mode is dialed with the switch off and on")
+                          "a click opens it, on every link of this opening")
                     policy.passOver(opening.sessionKey, offers: [opening])
                     check(policy.update([opening, wireless]).isEmpty && policy.update([]).isEmpty && policy.update([wireless]).isEmpty
                           && dial(opening, on: false, now: 40) == .no && dial(wireless, on: false, now: 40) == .no,
                           "a closed picture stays closed for this opening of the mode, on every link and when its offer comes back")
-                    check(policy.update([next]) == [next.sessionKey] && dial(next, on: false, now: 40) == .now,
-                          "the next opening of the mode is dialed again")
+                    check(policy.update([next]) == [next.sessionKey] && dial(next, on: false, now: 40) == .no && dial(next, now: 40) == .no,
+                          "the next opening of the mode waits for a click again")
+                    policy.ask(next.sessionKey, offers: [next])
                     policy.passOver(next.sessionKey, offers: [next])
-                    policy.allow(next.sessionKey)
-                    check(dial(next, now: 40) == .now, "a click on the switch opens it in the same opening too")
+                    check(dial(next, now: 40) == .no && policy.asks(next), "a stream that cannot be shown is not dialed again, its window stays")
+                    policy.ask(next.sessionKey, offers: [next])
+                    check(dial(next, now: 40) == .now, "a click opens it in the same opening too")
                     // Leaving the mode against losing the link: 8 is the network here, 4 the cable.
                     var modes = SendModes()
                     var overCable = ReceiverChoice(name: opening.name, link: link, address: "fe80::1", port: DiscoveryProfile.port,
                                                    credential: .paired(peer), role: .view, asksNow: true)
                     let key = overCable.sessionKey
-                    check(!modes.asks(key) && !modes.update([overCable]) && modes.asks(key), "an offer with n asks for the screen")
+                    check(!modes.asks(key) && !modes.update([overCable]) && modes.asks(key), "an offer with n is send mode")
                     check(modes.update([]) && modes.asks(key), "an offer that went away is undecided until the links were checked")
                     modes.checked(linksUp: [8])
                     check(modes.asks(key) && !modes.update([]), "without its cable the view goes on waiting")

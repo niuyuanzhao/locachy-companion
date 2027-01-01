@@ -506,7 +506,7 @@ enum ReceiverSession: Equatable {
 
     // Kept separate from display and view events: update connections never carry video or input.
     enum UpdateEvent: Equatable, Sendable {
-        case accepted, state, reloading, refused(UpdateRefusal), ignore
+        case accepted, state, log, reloading, refused(UpdateRefusal), ignore
     }
 
     mutating func receiveUpdate(_ object: [String: Any]) throws -> UpdateEvent {
@@ -527,6 +527,7 @@ enum ReceiverSession: Equatable {
             self = .ended
             return .refused(.closing)
         case (.updating, "state"): return .state
+        case (.updating, "log"): return .log
         case (.updating, "reloading") where object.count == 1: return .reloading
         case (.ended, _): return .ignore
         default: throw SenderError("Unexpected update control message: \(type ?? "missing type")")

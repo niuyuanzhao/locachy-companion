@@ -466,7 +466,7 @@ final class SecureTransport {
                 // After the lobby the host pushes state. No periodic application wakeup.
                 timer?.cancel(); timer = nil
                 try onUpdate?(event, payload)
-            case .state, .reloading: try onUpdate?(event, payload)
+            case .state, .log, .reloading: try onUpdate?(event, payload)
             }
             return
         }

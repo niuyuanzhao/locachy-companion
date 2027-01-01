@@ -186,10 +186,10 @@ xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos
 "$OUT/tests/hid-tests"
 
 xcrun swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macos13.0" \
-    -sdk "$(xcrun --sdk macosx --show-sdk-path)" -framework IOKit -framework Network -framework Security \
+    -sdk "$(xcrun --sdk macosx --show-sdk-path)" -framework AppKit -framework IOKit -framework Network -framework Security \
     "$HERE/sources/Wire.swift" "$HERE/sources/PairingCode.swift" "$HERE/sources/PeerStore.swift" \
     "$HERE/sources/SecureTransport.swift" "$HERE/sources/LinkInterfaces.swift" "$HERE/sources/Discovery.swift" \
-    "$HERE/sources/UpdateSession.swift" \
+    "$HERE/sources/UpdateSession.swift" "$HERE/sources/UpdateOutputWindow.swift" \
     "$HERE/tests/ConnectionTests.swift" -o "$OUT/tests/connection-tests"
 "$OUT/tests/connection-tests"
 

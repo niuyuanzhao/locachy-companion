@@ -72,7 +72,7 @@ struct ReceiverChoice: Equatable, RankedEndpoint {
     let credential: Credential
     var wireless = false
     var role = SessionRole.display
-    // A receiver in send mode: its screen wants to be shown now.
+    // A receiver in send mode: its screen is all it offers.
     var asksNow = false
 
     // The receiver's instance name stands for one opening of its program: it
@@ -247,8 +247,8 @@ enum DiscoveryProfile {
     // never carries it (extdisplay-broker-protocol.h).
     static let wirelessKey = "w"
     // What the receiver offers, one letter each, others are ignored. Absent or
-    // `d`: a display; `s`: its screen, to paired computers; `n`: it wants to be
-    // shown now (send mode, `sn`); `u`: update control, for authorized paired computers.
+    // `d`: a display; `s`: its screen, to paired computers; `n`: nothing
+    // else (send mode, `sn`); `u`: update control, for authorized paired computers.
     static let offersKey = "o"
     private static let knownTXTKeys = Set(["pv", "n", "code", "pair", "name", wirelessKey, offersKey] + tagKeys)
     private static let tagsPerField = 15
@@ -380,18 +380,23 @@ struct ReconnectBackoff {
     }
 }
 
-// Which offers are dialed without a click: display and cable pairing while
-// offered, a view while requested, and paired update control unless refused.
+// Which offers are dialed: display and cable pairing while offered, paired
+// update control unless refused, and a view while its switch is on. In send
+// mode only a click opens the view, and only for that opening of the mode: the
+// other computer can never put a window on this Mac.
 struct DialPolicy {
     enum Decision: Equatable { case no, after(TimeInterval), now }
 
     // Session key -> openings (ReceiverChoice.opening) with a dismissed or
     // unusable view, or a refused update role. The next opening is dialed again.
     private var passedOver: [String: Set<String>] = [:]
+    // Session key -> openings of send mode whose screen the person asked for.
+    private var asked: [String: Set<String>] = [:]
 
     func wants(_ offer: ReceiverChoice, switchedOn: Bool) -> Bool {
         switch offer.role {
-        case .view: return (switchedOn || offer.asksNow) && passedOver[offer.sessionKey] == nil
+        case .view:
+            return (offer.asksNow ? asks(offer) : switchedOn) && passedOver[offer.sessionKey] == nil
         case .update: return offer.credential.peer != nil && passedOver[offer.sessionKey] == nil
         case .display, .pairing: return true
         }
@@ -409,8 +414,15 @@ struct DialPolicy {
         passedOver[key, default: []].formUnion(Self.openings(offers, of: key))
     }
 
-    // The person asks for this view.
     mutating func allow(_ key: String) { passedOver.removeValue(forKey: key) }
+
+    func asks(_ offer: ReceiverChoice) -> Bool { asked[offer.sessionKey]?.contains(offer.opening) == true }
+
+    // The person asks for this view.
+    mutating func ask(_ key: String, offers: [ReceiverChoice]) {
+        allow(key)
+        asked[key] = Self.openings(offers, of: key)
+    }
 
     // The offers that are there now. Returns the sessions free to be dialed
     // again. An offer that only goes away and comes back is no new opening.
@@ -445,8 +457,7 @@ struct ReloadRedial {
     }
 }
 
-// Receivers in send mode, by session key: their last offer asked for the screen
-// to be shown. When it goes away the mode was left, unless its link went with
+// Receivers in send mode, by session key, from their last offer. When it goes away the mode was left, unless its link went with
 // it; a check of the links made after that decides. Without its link the view
 // waits for the next offer.
 struct SendModes {

@@ -93,7 +93,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         var viewError: String? = nil
         // Its window is open without a connection.
         var viewWaits = false
-        // Dialed without a click: its switch is on, or it is in send mode.
+        // To be dialed: its switch is on, or the person asked for it in send mode.
         var viewWanted = false
         var update: UpdateSession? = nil
         var updateChoice: ReceiverChoice? = nil
@@ -108,7 +108,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             return session == nil ? choice != nil : session?.action != nil
         }
         var linkLabel: String? { (session?.choice ?? choice ?? updateChoice)?.rank.label ?? offer?.rank.label }
-        var showsScreen: Bool { storedPeer?.showsScreen == true }
+        // "Show NAME's screen": in send mode for this opening of the mode, else the remembered switch.
+        var showsScreen: Bool { inSendMode ? viewWanted : storedPeer?.showsScreen == true }
         var playsSound: Bool { storedPeer?.playsSound != false }
         // The receiver offers its screen to this Mac now.
         var canView: Bool { view != nil || viewChoice != nil }
@@ -135,6 +136,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             if state.phase == .reconnectToApply && state.canReload { return .reload }
             return state.canStartUpdate ? .update : nil
         }
+
+        var canShowOutput: Bool { update?.readyState?.canLog == true }
 
         var canRestartConnection: Bool {
             updateChoice != nil && !reloading && update?.readyState?.canReload == true
@@ -190,6 +193,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     private let forgetButton = NSButton(title: "Forget", target: nil, action: nil)
     private let retryButton = NSButton(title: "Rescan", target: nil, action: nil)
     private let updateButton = NSButton(title: "Update", target: nil, action: nil)
+    private let outputButton = NSButton(title: "Show Output", target: nil, action: nil)
     private let updateAllButton = NSButton(title: "Update All", target: nil, action: nil)
     private let viewSwitch = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let soundSwitch = NSButton(checkboxWithTitle: "Sound", target: nil, action: nil)
@@ -222,6 +226,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
     // Views without a connection. The next dial takes their window over. One
     // that no click opened stays unseen until there is a picture (isOpen).
     private var endedViews: [String: ViewSession] = [:]
+    private var updateOutputs: [String: UpdateOutputWindow] = [:]
     // A worse-ranked connection being left for a better-ranked endpoint of the
     // same receiver; the receiver closes it once the new one authenticates.
     // It is not a second candidate and cannot schedule a redial.
@@ -465,6 +470,10 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let presentKeys = Set(choices.map { $0.sessionKey })
         let viewOffers = offered.filter { $0.role == .view }
         for key in dialPolicy.update(offered) { resetRetry(for: key) }
+        // A program that reloaded itself is a new opening: what was shown goes on.
+        for choice in matched where choice.role == .view && reloadRedials[choice.sessionKey] != nil {
+            dialPolicy.ask(choice.sessionKey, offers: matched)
+        }
         if sendModes.update(viewOffers) { watcher.refresh() }
         closeUnwantedViews()
 
@@ -583,18 +592,18 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
-    private func showUserWindow() {
-        userOpenedWindow = true
+    private func showUserWindow(_ selected: NSWindow? = nil) {
+        if selected == nil { userOpenedWindow = true }
         NSApplication.shared.setActivationPolicy(.regular)
-        window.makeKeyAndOrderFront(nil)
+        (selected ?? window).makeKeyAndOrderFront(nil)
         NSApplication.shared.activate(ignoringOtherApps: true)
     }
 
-    // The app is in the Dock and the app switcher while this window or a
-    // receiver's screen is open, also while that waits for its next dial.
+    // Stay in the Dock while any user window is open, even between connections.
     private func leaveDock(closing: Bool = false) {
         guard closing || !(window.isVisible || window.isMiniaturized),
               NSApplication.shared.activationPolicy() != .accessory,
+              updateOutputs.isEmpty,
               !endedViews.values.contains(where: { $0.isOpen }),
               !sessions.values.contains(where: { $0.view?.isOpen == true }) else { return }
         NSApplication.shared.setActivationPolicy(.accessory)
@@ -720,7 +729,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 if row.canRestartConnection && row.updateAction != .reload {
                     actions.append(("Restart Connection", .reload))
                 }
-                if (!actions.isEmpty || !blockers.isEmpty) && submenu.numberOfItems > 0 {
+                if submenu.numberOfItems > 0 {
                     submenu.addItem(.separator())
                 }
                 if !blockers.isEmpty {
@@ -734,6 +743,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     item.representedObject = UpdateTarget(key: row.key, session: session, action: action)
                     submenu.addItem(item)
                 }
+                let output = NSMenuItem(title: "Show Update Output", action: #selector(menuShowOutputPressed(_:)), keyEquivalent: "")
+                output.target = self
+                output.representedObject = row.key
+                output.isEnabled = row.canShowOutput
+                submenu.addItem(output)
             }
             item.submenu = submenu
             menu.addItem(item)
@@ -811,6 +825,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         forgetButton.target = self; forgetButton.action = #selector(forgetPressed)
         retryButton.target = self; retryButton.action = #selector(retryPressed)
         updateButton.target = self; updateButton.action = #selector(updatePressed)
+        outputButton.target = self; outputButton.action = #selector(showOutputPressed)
         updateAllButton.target = self; updateAllButton.action = #selector(updateAllPressed)
         recording.target = self; recording.action = #selector(recordingPressed)
         accessibility.target = self; accessibility.action = #selector(accessibilityPressed)
@@ -822,7 +837,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         permissionButtons.orientation = .horizontal
         permissionButtons.spacing = 8
 
-        let actions = NSStackView(views: [connectButton, pairButton, forgetButton, retryButton, updateButton, updateAllButton])
+        let actions = NSStackView(views: [connectButton, pairButton, forgetButton, retryButton, updateButton, outputButton, updateAllButton])
         actions.orientation = .horizontal
         actions.spacing = 8
 
@@ -893,13 +908,14 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         pairingClient?.client.cancel()
         pairingClient = nil
         cancelAllRetries()
+        terminating = true
+        for output in Array(updateOutputs.values) { output.close() }
         if sessions.isEmpty && handoff.isEmpty {
             discovery.stop()
             watcher.stop()
             InputCoordinator.shared.shutdown()
             return .terminateNow
         }
-        terminating = true
         for key in sessions.keys { stopSession(key, reason: "Stopped by the Mac") }
         for session in handoff.values { session.sender?.stop() }
         // Safety timeout: reply even if a session never reports its end.
@@ -1089,7 +1105,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             byKey[key]?.viewError = wantsView(viewKey) ? sessionErrors[viewKey] : nil
             byKey[key]?.viewWaits = endedViews[viewKey]?.isOpen == true
             byKey[key]?.viewWanted = offer.map { dialPolicy.wants($0, switchedOn: showsScreen(viewKey)) }
-                ?? (showsScreen(viewKey) || endedViews[viewKey] != nil)
+                ?? (sessions[viewKey] != nil || endedViews[viewKey] != nil || (!sendModes.asks(viewKey) && showsScreen(viewKey)))
             let updateKey = ReceiverChoice.updateKey(key)
             byKey[key]?.update = sessions[updateKey]?.update
             byKey[key]?.updateChoice = choices.first { $0.sessionKey == updateKey }
@@ -1210,7 +1226,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         let updateAction = selectedRow?.updateAction
         updateButton.title = updateAction?.title ?? "Update"
         updateButton.isEnabled = updateAction != nil
+        outputButton.isEnabled = selectedRow?.canShowOutput == true
         updateAllButton.isEnabled = readyUpdates.count >= 2
+        for row in rows {
+            updateOutputs[row.key]?.subtitle = row.updateStatus
+        }
         updateStatusItem()
     }
 
@@ -1469,7 +1489,12 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             guard let self, let update, self.sessions[key]?.update === update else { return }
             self.sessions[key]?.state = .active("")
             self.established(key)
+            if self.updateOutputs[choice.peerKey] != nil { update.follow(true) }
             self.rebuildRows()
+        }
+        update.onLog = { [weak self, weak update] start, text in
+            guard let self, let update, self.sessions[key]?.update === update else { return }
+            self.updateOutputs[choice.peerKey]?.append(start: start, text: text)
         }
         update.onReloading = { [weak self, weak update] in
             guard let self, let update, self.sessions[key]?.update === update else { return }
@@ -1771,15 +1796,57 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         }
     }
 
-    private var readyUpdates: [UpdateSession] {
-        rows.compactMap { $0.updateAction == .update ? $0.update : nil }
-    }
+    private var readyUpdates: [RowItem] { rows.filter { $0.updateAction == .update } }
 
     @objc private func updateAllPressed() {
         let ready = readyUpdates
         guard ready.count >= 2 else { return }
+        showUpdateOutputs(ready)
         // Each connection has its own nonblocking transport queue.
-        ready.forEach { $0.update() }
+        ready.forEach { $0.update?.update() }
+    }
+
+    @objc private func showOutputPressed() {
+        if let row = rows.first(where: { $0.key == selectedKey }) { showUpdateOutputs([row]) }
+    }
+
+    @objc private func menuShowOutputPressed(_ item: NSMenuItem) {
+        guard let key = item.representedObject as? String,
+              let row = rows.first(where: { $0.key == key }) else { return }
+        showUpdateOutputs([row])
+    }
+
+    private func showUpdateOutputs(_ hosts: [RowItem]) {
+        var first: UpdateOutputWindow?
+        var anchor = updateOutputs.values.first
+        for row in hosts where row.canShowOutput {
+            let key = row.key
+            let output: UpdateOutputWindow
+            if let existing = updateOutputs[key] {
+                output = existing
+            } else {
+                output = UpdateOutputWindow(name: displayName(for: row))
+                output.subtitle = row.updateStatus
+                output.onClosed = { [weak self] in
+                    guard let self else { return }
+                    self.updateOutputs.removeValue(forKey: key)
+                    self.sessions[ReceiverChoice.updateKey(key)]?.update?.follow(false)
+                    if !self.terminating { self.leaveDock() }
+                }
+                updateOutputs[key] = output
+                if let anchor {
+                    anchor.addTabbedWindow(output, ordered: .above)
+                } else {
+                    anchor = output
+                }
+            }
+            row.update?.follow(true)
+            if first == nil { first = output }
+        }
+        if let first {
+            first.tabGroup?.selectedWindow = first
+            showUserWindow(first)
+        }
     }
 
     @objc private func updatePressed() {
@@ -1801,6 +1868,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             target.session.check()
         case .update:
             guard row.updateAction == .update else { return }
+            showUpdateOutputs([row])
             target.session.update()
         case .cancel:
             guard row.updateAction == .cancel else { return }
@@ -1873,6 +1941,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 return
             }
             if latest.phase == state.phase {
+                self.showUpdateOutputs([row])
                 target.session.update()
             } else {
                 self.showNotice("The update state changed. Review it before continuing.", isError: false)
@@ -1889,9 +1958,13 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         storedPeers.contains { $0.showsScreen == true && ReceiverChoice.viewKey(ReceiverChoice.pairedKey($0.hostID)) == key }
     }
 
-    // Its switch is on, or it is in send mode and asks for it.
+    // Its switch is on, or the person asked for it in send mode. An open view
+    // also waits while a link is away with its offer, and for a reload.
     private func wantsView(_ key: String) -> Bool {
-        showsScreen(key) || sendModes.asks(key)
+        if reloadRedials[key] != nil { return true }
+        guard sendModes.asks(key) else { return showsScreen(key) }
+        let offers = viewOffers.filter { $0.sessionKey == key }
+        return offers.isEmpty || offers.contains(where: dialPolicy.asks)
     }
 
     private func closeUnwantedViews() {
@@ -1919,8 +1992,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     // "Show NAME's screen".
     private func switchView(_ on: Bool, hostID: String) {
-        guard remember(\.showsScreen, on, hostID: hostID) else { return }
         let key = ReceiverChoice.viewKey(ReceiverChoice.pairedKey(hostID))
+        guard sendModes.asks(key) || remember(\.showsScreen, on, hostID: hostID) else { return }
         if on {
             openView(key)
         } else {
@@ -1932,7 +2005,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     // For a click: at once when the receiver offers its screen.
     private func openView(_ key: String) {
-        dialPolicy.allow(key)
+        dialPolicy.ask(key, offers: viewOffers)
         connectPeer(for: key)
         if !choices.contains(where: { $0.sessionKey == key }) {
             showNotice("The screen opens as soon as the receiver offers it.", isError: false)
@@ -2114,7 +2187,10 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         for hostID in changed {
             let peerKey = ReceiverChoice.pairedKey(hostID), viewKey = ReceiverChoice.viewKey(peerKey)
             let updateKey = ReceiverChoice.updateKey(peerKey)
-            if current[hostID] == nil { closeView(viewKey) }
+            if current[hostID] == nil {
+                closeView(viewKey)
+                updateOutputs[peerKey]?.close()
+            }
             dialPolicy.allow(updateKey)
             for key in [peerKey, viewKey, updateKey] {
                 reloadRedials.removeValue(forKey: key)
