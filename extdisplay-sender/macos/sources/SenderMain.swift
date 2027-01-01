@@ -86,7 +86,10 @@ final class Sender {
     private var startTask: Task<Void, Never>?
     private var finished = false
     var onHeld: ((String) -> Void)?
-    // A link handoff may defer hello delivery until the old display has torn down.
+    // True while a connection on a better link takes this one's place: the
+    // receiver ends it, and the display goes on there.
+    var isReplaced: (() -> Bool)?
+    // A link handoff defers hello delivery until the old session has let the display go.
     var deliverHello: ((@escaping () -> Void) -> Void)?
     var onStarting: ((Panel) -> Void)?
     var onActive: ((Panel) -> Void)?
@@ -160,7 +163,10 @@ final class Sender {
         }
         transport.onEnd = { [weak self] reason, authFailed, redial in
             self?.removeInputCapture()
-            DispatchQueue.main.async { self?.finish(reason, code: redial == nil ? 1 : 0, authFailed: authFailed, redial: redial) }
+            let lost = redial == nil && !authFailed && self?.transport.stoppedHere == false
+            DispatchQueue.main.async {
+                self?.finish(reason, code: redial == nil ? 1 : 0, authFailed: authFailed, redial: redial, lost: lost)
+            }
         }
     }
 
@@ -261,10 +267,13 @@ final class Sender {
         captureLock.unlock()
     }
 
-    func stop(_ reason: String = "Stopped by the Mac") { finish(reason, code: 0) }
-    private func finish(_ reason: String, code: Int32, authFailed: Bool = false, redial: ReceiverSession.Redial? = nil) {
+    // `returns`: the connection is made again right away, or when its link is back.
+    func stop(_ reason: String = "Stopped by the Mac", returns: Bool = false) { finish(reason, code: 0, lost: returns) }
+    private func finish(_ reason: String, code: Int32, authFailed: Bool = false, redial: ReceiverSession.Redial? = nil,
+                        lost: Bool = false) {
         guard !finished else { return }
         finished = true
+        capture?.keepsDisplay = lost || (redial != nil && isReplaced?() == true)
         removeInputCapture()
         // Close the transport immediately so a dead or superseded cable link
         // stops waiting on peer I/O while CaptureSession finishes teardown.
@@ -275,7 +284,7 @@ final class Sender {
             // Do not let a suspended startCapture create a stream after cleanup.
             await pendingStart?.value
             if let capture = self.capture {
-                await capture.stopAsync(reason)
+                await capture.stop(reason)
                 self.capture = nil
             } else {
                 SenderLog.info(reason)

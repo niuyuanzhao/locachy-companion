@@ -576,7 +576,14 @@ final class SecureTransport {
         notifyDrain?()
     }
 
-    func stop(_ reason: String) { queue.async { self.finish(reason) } }
+    // Transport queue: this Mac ended the connection, not the receiver or the link.
+    private(set) var stoppedHere = false
+    func stop(_ reason: String) {
+        queue.async {
+            if !self.ended { self.stoppedHere = true }
+            self.finish(reason)
+        }
+    }
     private func finish(_ reason: String, authFailed: Bool = false, force: Bool = false,
                         redial: ReceiverSession.Redial? = nil) {
         guard !ended else { return }

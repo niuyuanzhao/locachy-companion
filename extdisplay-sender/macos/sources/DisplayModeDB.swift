@@ -6,6 +6,10 @@ struct SavedDisplayMode: Codable, Equatable {
     let pointsHigh: Int
     let pixelsWide: Int
     let pixelsHigh: Int
+
+    func hasPoints(of other: SavedDisplayMode) -> Bool {
+        pointsWide == other.pointsWide && pointsHigh == other.pointsHigh
+    }
 }
 
 final class DisplayModeDB {

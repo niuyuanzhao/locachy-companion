@@ -382,7 +382,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             linkLossConfirmWork?.cancel()
             linkLossConfirmWork = nil
         }
-        for key in lostSessions { stopSession(key, reason: "Thunderbolt link disconnected") }
+        for key in lostSessions { stopSession(key, reason: "Thunderbolt link disconnected", returns: true) }
         if !snapshot.links.isEmpty && !discoveryErrorIsPolicy {
             problem = nil
         }
@@ -532,16 +532,16 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                     $0.name == choice.name && $0.link == choice.link
                 }
                 if stillAdvertised && !offered.contains(choice) {
-                    stopSession(key, reason: "Receiver advertisement updated")
+                    stopSession(key, reason: "Receiver advertisement updated", returns: true)
                 }
             } else if !session.usingStoredCredential, !offered.isEmpty,
                       !offered.contains(where: { $0.credential == choice.credential }) {
-                stopSession(key, reason: "Receiver advertisement updated")
+                stopSession(key, reason: "Receiver advertisement updated", returns: true)
             } else if case .held = session.state, ReceiverRouting.isPairedNow(choice, matched),
                       choice.role == .pairing || rememberedOverCable[key] == nil {
                 // The receiver would go on listing this Mac as a new one. A
                 // display that was remembered on this connection carries on.
-                stopSession(key, reason: "Pairing credential updated")
+                stopSession(key, reason: "Pairing credential updated", returns: true)
             }
         }
 
@@ -571,7 +571,7 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         var redials = current.state == .connecting || current.view != nil || current.update != nil
         if case .held = current.state { redials = true }
         if redials {
-            stopSession(key, reason: "Receiver advertisement updated")
+            stopSession(key, reason: "Receiver advertisement updated", returns: true)
             return
         }
         if current.state == .releasing { return } // The receiver still needs to see the release.
@@ -756,6 +756,14 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             let allItem = NSMenuItem(title: "Disconnect All Displays", action: #selector(menuDisconnectAllPressed), keyEquivalent: "")
             allItem.target = self
             menu.addItem(allItem)
+        }
+
+        for display in ReceiverDisplays.shared.kept {
+            let item = NSMenuItem(title: "Remove the lost display \(display.identity.name)", action: #selector(menuRemoveDisplay(_:)),
+                                  keyEquivalent: "")
+            item.target = self
+            item.representedObject = display
+            menu.addItem(item)
         }
 
         if readyUpdates.count >= 2 {
@@ -1236,9 +1244,9 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
 
     // MARK: - Auto-connect & Session Management
 
-    private func stopSession(_ key: String, reason: String) {
+    private func stopSession(_ key: String, reason: String, returns: Bool = false) {
         switch sessions[key]?.link {
-        case .display(let sender)?: sender.stop(reason)
+        case .display(let sender)?: sender.stop(reason, returns: returns)
         case .view(let view)?: view.end(reason)
         case .update(let update)?: update.stop(reason)
         case nil: break
@@ -1382,6 +1390,10 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 self.sessions[key]?.state = .held(showing)
                 self.established(key)
                 self.rebuildRows()
+            }
+            sender.isReplaced = { [weak self, weak sender] in
+                guard let self, let sender else { return false }
+                return self.handoff[key]?.sender === sender
             }
             if handoff[key] != nil {
                 sender.deliverHello = { [weak self, weak sender] deliver in
@@ -1528,8 +1540,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
             resetRetry(for: key)
             lobbyRedials.removeValue(forKey: key)
             sessionErrors.removeValue(forKey: key)
-            handoff[key]?.sender?.stop(ReloadRedial.detail)
-            if key != choice.sessionKey { stopSession(key, reason: ReloadRedial.detail) }
+            handoff[key]?.sender?.stop(ReloadRedial.detail, returns: true)
+            if key != choice.sessionKey { stopSession(key, reason: ReloadRedial.detail, returns: true) }
         }
         // Keep resolving on the same interfaces. No polling during a reload.
         rematchAdvertisements()
@@ -1794,6 +1806,11 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
         for session in sessions.values where session.action == .release {
             session.sender?.sendLobby(.release)
         }
+    }
+
+    @objc private func menuRemoveDisplay(_ sender: NSMenuItem) {
+        guard let display = sender.representedObject as? ReceiverDisplay else { return }
+        Task { await ReceiverDisplays.shared.letGo(display) }
     }
 
     private var readyUpdates: [RowItem] { rows.filter { $0.updateAction == .update } }
@@ -2203,8 +2220,8 @@ final class ConnectionWindow: NSObject, NSApplicationDelegate, NSWindowDelegate,
                 // a key closes every live connection made with it, on any link.
                 if previous[hostID] != current[hostID] {
                     let reason = current[hostID] == nil ? "Pairing credential forgotten" : "Pairing credential updated"
-                    stopSession(key, reason: reason)
-                    handoff[key]?.sender?.stop(reason)
+                    stopSession(key, reason: reason, returns: current[hostID] != nil)
+                    handoff[key]?.sender?.stop(reason, returns: current[hostID] != nil)
                 }
             }
         }

@@ -371,42 +371,30 @@ enum DisplayModeTests {
         reg.release(serialNum: reclaimed.serialNum)
     }
 
-    static func testVirtualDisplayResetPolicy() {
-        final class Token {}
-        let tokenA = Token()
-        let tokenB = Token()
-        let a = ObjectIdentifier(tokenA)
-        let b = ObjectIdentifier(tokenB)
-        var policy = VirtualDisplayResetPolicy()
-
-        check(!policy.shouldResetBeforeAttach && !policy.partialDisconnectObserved,
-              "VirtualDisplayResetPolicy starts idle with no reset required for first display")
-        policy.recordAttach(a)
-        check(policy.shouldResetBeforeAttach && !policy.partialDisconnectObserved,
-              "VirtualDisplayResetPolicy requests reset when a second virtual display attaches alongside an active one")
-
-        // Single display disconnect leaves zero displays: next fresh attach needs no reset.
-        policy.recordDetach(a)
-        check(!policy.shouldResetBeforeAttach && !policy.partialDisconnectObserved,
-              "VirtualDisplayResetPolicy clears reset state once all virtual displays disconnect")
-
-        // Reset sequence when B joins A: drain to zero, attach A and B together.
-        policy.recordAttach(a)
-        policy.recordResetDrained()
-        check(!policy.shouldResetBeforeAttach && policy.activeTokens.isEmpty,
-              "VirtualDisplayResetPolicy clears active tokens after draining displays to zero")
-        policy.recordAttach(a)
-        policy.recordAttach(b)
-
-        // Partial disconnect (B leaves while A stays): marks partial disconnect, keeps A active.
-        policy.recordDetach(b)
-        check(policy.partialDisconnectObserved && policy.shouldResetBeforeAttach && policy.activeTokens == [a],
-              "VirtualDisplayResetPolicy marks partial disconnect when one virtual display detaches while another remains")
-
-        // Remaining display also detaches: table naturally resets to zero.
-        policy.recordDetach(a)
-        check(!policy.partialDisconnectObserved && !policy.shouldResetBeforeAttach && policy.activeTokens.isEmpty,
-              "VirtualDisplayResetPolicy clears partial disconnect once the last virtual display detaches")
+    // Who gets the display back that was kept for a lost receiver.
+    static func testReturningReceiver() {
+        func panel(_ host: String, model: String = "20QD0000US", hostID: String? = nil,
+                   size: (Int, Int) = (3840, 2160)) -> Panel {
+            let id = hostID.map { "\"hostId\":\"\($0)\"," } ?? ""
+            let hello = """
+            {"type":"hello","pv":3,"locachy":1,"device":"LOCachy","host":"\(host)","model":"\(model)",\(id)"pixelsWide":\(size.0),"pixelsHigh":\(size.1),"scale":2.0,"panel":{"width":\(size.0),"height":\(size.1),"scale":2.0},"displayMaxFrameRate":60,"extendedOnly":true,"videoCaps":[{"codec":"h264","maxWidth":4096,"maxHeight":4096,"maxFramesPerSecond":60}],"input":["key","button","cancel","pointer","scroll"]}
+            """
+            return try! Panel(hello: Wire.object(Data(hello.utf8)))
+        }
+        let first = "hostid-office-001", second = "hostid-desk-002"
+        check(panel("office").isSameReceiver(as: panel("office")) && !panel("office").isSameReceiver(as: panel("lab"))
+              && !panel("office").isSameReceiver(as: panel("office", model: "Other")),
+              "a returning receiver is known by its names when it gives no host ID")
+        check(panel("office", hostID: first).isSameReceiver(as: panel("renamed", hostID: first))
+              && !panel("office", hostID: first).isSameReceiver(as: panel("office", hostID: second)),
+              "the host ID decides when both have one")
+        check(panel("office", hostID: first).isSameReceiver(as: panel("office"))
+              && panel("office").isSameReceiver(as: panel("office", hostID: first)),
+              "a receiver that gives its host ID on one of its links only keeps its display")
+        check(panel("office").hasSameDisplay(as: panel("lab"))
+              && !panel("office").hasSameDisplay(as: panel("office", size: (2560, 1440)))
+              && !panel("office").hasSameDisplay(as: panel("office", size: (2160, 3840))),
+              "a kept display fits only a panel of the same size and orientation")
     }
 
     static func main() {
@@ -415,7 +403,7 @@ enum DisplayModeTests {
         testFramePacer()
         testModeDB()
         testDisplayIdentity()
-        testVirtualDisplayResetPolicy()
+        testReturningReceiver()
         if failures != 0 {
             print("FAIL: \(failures) display mode test(s)")
             exit(1)

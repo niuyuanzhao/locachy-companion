@@ -13,114 +13,6 @@ enum SenderLog {
     static func info(_ text: String) { fputs("locachy-macos: \(text)\n", stderr) }
 }
 
-// Serializes WindowServer virtual-display creation and display configuration
-// transactions across concurrent sessions so two simultaneous connects never
-// interleave CGBeginDisplayConfiguration / CGCompleteDisplayConfiguration.
-@MainActor
-private final class DisplaySetupGate {
-    static let shared = DisplaySetupGate()
-    private var busy = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func withLock<T>(_ operation: @MainActor () async throws -> T) async throws -> T {
-        while busy {
-            await withCheckedContinuation { continuation in
-                waiters.append(continuation)
-            }
-        }
-        busy = true
-        defer {
-            busy = false
-            if !waiters.isEmpty {
-                let next = waiters.removeFirst()
-                next.resume()
-            }
-        }
-        return try await operation()
-    }
-
-    func run<T>(_ operation: @MainActor () async -> T) async -> T {
-        while busy {
-            await withCheckedContinuation { continuation in
-                waiters.append(continuation)
-            }
-        }
-        busy = true
-        defer {
-            busy = false
-            if !waiters.isEmpty {
-                let next = waiters.removeFirst()
-                next.resume()
-            }
-        }
-        return await operation()
-    }
-}
-
-@available(macOS 14.0, *)
-@MainActor
-private final class VirtualDisplayCoordinator {
-    static let shared = VirtualDisplayCoordinator()
-    private var policy = VirtualDisplayResetPolicy()
-    private var sessions: [ObjectIdentifier: CaptureSession] = [:]
-
-    func register(_ session: CaptureSession) {
-        let token = ObjectIdentifier(session)
-        sessions[token] = session
-        policy.recordAttach(token)
-    }
-
-    func unregister(_ session: CaptureSession) {
-        let token = ObjectIdentifier(session)
-        sessions.removeValue(forKey: token)
-        policy.recordDetach(token)
-    }
-
-    // Must be called while holding DisplaySetupGate.shared. Runs inside an
-    // uncancelled MainActor task so cancellation of the newly arriving session
-    // never leaves existing live sessions half-suspended.
-    func suspendAllIfNeeded() async -> [CaptureSession] {
-        guard policy.shouldResetBeforeAttach else { return [] }
-        let live = Array(sessions.values).filter { !$0.isStopped }
-        guard !live.isEmpty else {
-            policy.recordResetDrained()
-            return []
-        }
-        return await Task { @MainActor in
-            SenderLog.info("Resetting \(live.count) active virtual display(s) before attaching another to avoid ScreenCaptureKit stream confusion (FB17797423)")
-            var suspendedIDs: [CGDirectDisplayID] = []
-            for session in live {
-                if let oldID = await session.suspendForReset() {
-                    suspendedIDs.append(oldID)
-                }
-                self.sessions.removeValue(forKey: ObjectIdentifier(session))
-            }
-            self.policy.recordResetDrained()
-            await Self.waitUntilOffline(suspendedIDs)
-            try? await Task.sleep(for: .milliseconds(150))
-            return live.filter { !$0.isStopped }
-        }.value
-    }
-
-    fileprivate static func waitUntilOffline(_ targets: [CGDirectDisplayID]) async {
-        guard !targets.isEmpty else { return }
-        let targetSet = Set(targets)
-        for _ in 0..<30 {
-            var count: UInt32 = 0
-            if CGGetOnlineDisplayList(0, nil, &count) == .success {
-                var online = [CGDirectDisplayID](repeating: 0, count: Int(count))
-                if count == 0 || (CGGetOnlineDisplayList(count, &online, &count) == .success
-                                 && targetSet.isDisjoint(with: online.prefix(Int(count)))) {
-                    return
-                }
-            }
-            // Teardown must finish even when called by a cancelled capture start.
-            await Task { try? await Task.sleep(for: .milliseconds(50)) }.value
-        }
-        SenderLog.info("WindowServer did not confirm the old virtual display was offline before the teardown deadline")
-    }
-}
-
 @available(macOS 14.0, *)
 final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let transport: SecureTransport
@@ -131,14 +23,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private let sendQueue = DispatchQueue(label: "locachy.macos.send", qos: .userInteractive)
     let inputQueue: DispatchQueue
     private let lock = NSLock()
-    private var display: VirtualDisplay?
-    private var claimedSerialNum: UInt32?
-    private var displayPlan: VirtualCanvasPlan?
-    private var allowedModes: [CGVirtualDisplayMode] = []
-    private var allowedPointSizes: [(Int, Int)] = []
-    private var displayMillimeters: CGSize = .zero
-    private var preferredIdentity: VirtualDisplayIdentity?
-    private var lastActiveMode: SavedDisplayMode?
+    private var display: ReceiverDisplay?
+    // Main thread, before the session stops: the receiver was lost and may be back soon.
+    var keepsDisplay = false
     private var stream: SCStream?
     private var encoder: VTCompressionSession?
     private var input: RemoteInput?
@@ -160,6 +47,11 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
     private var pacer: FramePacer
     private var cachedScrollScale = 1.0
+    private var capturedDisplay: CGDirectDisplayID = 0 // Under `lock`.
+    // Sample queue: where the last picture came from, and the check of a wrong one.
+    private var shownRect: CGRect?
+    private var sourceCheck: DispatchWorkItem?
+    private var sourceRepairs = 0 // Under `lock`; until a picture of its own display comes.
     private var framesEncoded: UInt64 = 0
     private var framesDropped: UInt64 = 0
     private var totalEncodeMs = 0.0
@@ -179,7 +71,6 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private var screenOff = false
     private var activityToken: NSObjectProtocol?
     private var consecutiveEncodeErrors = 0
-    private var reconfigRegistered = false
     private var reconfigContext: UnsafeMutableRawPointer?
     private var metalScaler: MetalImageScaler?
     private var metalScalerInitialized = false
@@ -218,305 +109,90 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     private func updateScrollScale(displayID: CGDirectDisplayID) {
         let bounds = CGDisplayBounds(displayID)
         let scale = bounds.width > 0 ? bounds.width / Double(max(1, panel.width)) : 1.0
-        lock.lock()
-        cachedScrollScale = scale
-        lock.unlock()
+        lock.withLock { cachedScrollScale = scale; capturedDisplay = displayID }
     }
 
     @MainActor
     private func refreshDisplayState() {
-        if let display {
-            updateScrollScale(displayID: display.displayID)
-        }
+        if let id = display?.id { updateScrollScale(displayID: id) }
         inputQueue.async { [weak self] in
             self?.input?.invalidateDisplayCache()
         }
     }
 
     @MainActor
-    private func createAndConfigureVirtualDisplay(
-        plan: VirtualCanvasPlan,
-        allowedModes: [CGVirtualDisplayMode],
-        allowedPointSizes: [(Int, Int)],
-        millimeters: CGSize,
-        preferredIdentity: VirtualDisplayIdentity,
-        preferredModeOverride: SavedDisplayMode?,
-        checkCancellation: Bool
-    ) async throws -> (CGDirectDisplayID, SavedDisplayMode) {
-        let first = plan.bootstrap
-        let initialModes: [CGVirtualDisplayMode]? = (plan.requested == first) ? allowedModes : nil
-        let claimed = ActiveDisplayRegistry.shared.claim(preferred: preferredIdentity)
-        claimedSerialNum = claimed.serialNum
-        do {
-            if checkCancellation { try Task.checkCancellation() }
-            var createdDisplay: VirtualDisplay?
-            var activeSerial = claimed.serialNum
-            for probe: UInt32 in 0..<8 {
-                if checkCancellation { try Task.checkCancellation() }
-                let probeSerial: UInt32
-                let probeProduct: UInt32
-                if probe == 0 {
-                    probeSerial = claimed.serialNum
-                    probeProduct = claimed.productID
-                } else {
-                    let bumped = ActiveDisplayRegistry.shared.claim(
-                        preferred: VirtualDisplayIdentity(
-                            name: claimed.name,
-                            serialNum: ((claimed.serialNum &+ probe) & 0x7FFF_FFFF) == 0 ? 1 : ((claimed.serialNum &+ probe) & 0x7FFF_FFFF),
-                            productID: 0x4C00 | ((claimed.productID &+ probe) & 0x00FF)
-                        )
-                    )
-                    ActiveDisplayRegistry.shared.release(serialNum: activeSerial)
-                    activeSerial = bumped.serialNum
-                    self.claimedSerialNum = activeSerial
-                    probeSerial = bumped.serialNum
-                    probeProduct = bumped.productID
-                }
-                if let candidate = VirtualDisplay(
-                    name: claimed.name, pointsWide: first.pointsWide, pointsHigh: first.pointsHigh,
-                    scale: first.scale, descriptorMaxPixelsPerAxis: plan.descriptorMaxPixelsPerAxis,
-                    sizeInMillimeters: millimeters, serialNum: probeSerial, productID: probeProduct,
-                    modes: initialModes
-                ) {
-                    createdDisplay = candidate
-                    break
-                }
-                if checkCancellation {
-                    try await Task.sleep(for: .milliseconds(100))
-                } else {
-                    try? await Task.sleep(for: .milliseconds(100))
-                }
-            }
-            guard let created = createdDisplay else {
-                throw SenderError("CGVirtualDisplay is unavailable or rejected this mode")
-            }
-            self.display = created
-            let displayID = created.displayID
-            if plan.requested != first {
-                guard await created.resize(pointsWide: plan.requested.pointsWide, pointsHigh: plan.requested.pointsHigh,
-                                           scale: plan.requested.scale, modes: allowedModes, movingTo: nil) else {
-                    throw SenderError("macOS rejected the receiver resolution")
-                }
-            }
-            let defaultTarget: SavedDisplayMode
-            let exactHiDPI = (panel.width / 2, panel.height / 2)
-            let native1x = (panel.width & ~1, panel.height & ~1)
-            if panel.scale == 2, min(panel.width, panel.height) >= 1296,
-               allowedPointSizes.contains(where: { $0.0 == exactHiDPI.0 && $0.1 == exactHiDPI.1 }) {
-                defaultTarget = SavedDisplayMode(
-                    pointsWide: exactHiDPI.0, pointsHigh: exactHiDPI.1,
-                    pixelsWide: exactHiDPI.0 * 2, pixelsHigh: exactHiDPI.1 * 2)
-            } else if allowedPointSizes.contains(where: { $0.0 == native1x.0 && $0.1 == native1x.1 }) {
-                defaultTarget = SavedDisplayMode(
-                    pointsWide: native1x.0, pointsHigh: native1x.1,
-                    pixelsWide: native1x.0, pixelsHigh: native1x.1)
-            } else if let closest = allowedPointSizes.min(by: {
-                abs($0.1 - panel.height) + abs($0.0 - panel.width) < abs($1.1 - panel.height) + abs($1.0 - panel.width)
-            }) {
-                defaultTarget = SavedDisplayMode(
-                    pointsWide: closest.0, pointsHigh: closest.1,
-                    pixelsWide: closest.0 * panel.scale, pixelsHigh: closest.1 * panel.scale)
-            } else {
-                defaultTarget = SavedDisplayMode(
-                    pointsWide: plan.requested.pointsWide, pointsHigh: plan.requested.pointsHigh,
-                    pixelsWide: plan.requested.pixelsWide, pixelsHigh: plan.requested.pixelsHigh)
-            }
-            var targetMode = preferredModeOverride
-                ?? DisplayModeDB.shared.lookup(for: panel, allowedPointSizes: allowedPointSizes)
-                ?? defaultTarget
-            for _ in 0..<20 {
-                if checkCancellation { try Task.checkCancellation() }
-                self.selectNativeMode(id: displayID, pointsWide: targetMode.pointsWide, pointsHigh: targetMode.pointsHigh,
-                                      pixelsWide: targetMode.pixelsWide, pixelsHigh: targetMode.pixelsHigh)
-                if let cur = CGDisplayCopyDisplayMode(displayID),
-                   cur.width == targetMode.pointsWide, cur.height == targetMode.pointsHigh,
-                   (cur.pixelWidth == targetMode.pixelsWide && cur.pixelHeight == targetMode.pixelsHigh
-                    || targetMode.pointsWide == panel.width) {
-                    break
-                }
-                if checkCancellation {
-                    try await Task.sleep(for: .milliseconds(50))
-                } else {
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
-            }
-            if let cur = CGDisplayCopyDisplayMode(displayID),
-               cur.width != targetMode.pointsWide || cur.height != targetMode.pointsHigh,
-               targetMode != defaultTarget {
-                targetMode = defaultTarget
-                for _ in 0..<20 {
-                    if checkCancellation { try Task.checkCancellation() }
-                    self.selectNativeMode(id: displayID, pointsWide: targetMode.pointsWide, pointsHigh: targetMode.pointsHigh,
-                                          pixelsWide: targetMode.pixelsWide, pixelsHigh: targetMode.pixelsHigh)
-                    if let updated = CGDisplayCopyDisplayMode(displayID),
-                       updated.width == targetMode.pointsWide, updated.height == targetMode.pointsHigh {
-                        break
-                    }
-                    if checkCancellation {
-                        try await Task.sleep(for: .milliseconds(50))
-                    } else {
-                        try? await Task.sleep(for: .milliseconds(50))
-                    }
-                }
-            }
-            guard CGDisplayIsInMirrorSet(displayID) != 1 else {
-                throw SenderError("macOS placed the LOCachy display in a mirror set")
-            }
-            guard let cur = CGDisplayCopyDisplayMode(displayID),
-                  cur.width > 0, cur.height > 0, cur.pixelWidth > 0, cur.pixelHeight > 0 else {
-                throw SenderError("Virtual display did not enter the requested display mode")
-            }
-            if cur.width != targetMode.pointsWide || cur.height != targetMode.pointsHigh {
-                // Accept another valid mode from our advertised list instead of
-                // discarding the virtual display and thrashing WindowServer.
-                guard allowedPointSizes.contains(where: { $0.0 == cur.width && $0.1 == cur.height }) else {
-                    throw SenderError("Virtual display did not enter the requested display mode")
-                }
-                SenderLog.info("Virtual display \(displayID) settled at \(cur.width)x\(cur.height) (px=\(cur.pixelWidth)x\(cur.pixelHeight)) instead of \(targetMode.pointsWide)x\(targetMode.pointsHigh); proceeding")
-            }
-            return (displayID, SavedDisplayMode(
-                pointsWide: cur.width, pointsHigh: cur.height,
-                pixelsWide: cur.pixelWidth, pixelsHigh: cur.pixelHeight))
-        } catch {
-            // Release the partially configured virtual display and serial inside
-            // DisplaySetupGate so WindowServer never overlaps teardown with a retry.
-            self.display = nil
-            if let serial = self.claimedSerialNum {
-                ActiveDisplayRegistry.shared.release(serialNum: serial)
-                self.claimedSerialNum = nil
-            }
-            throw error
-        }
-    }
-
-    @MainActor
-    func suspendForReset() async -> CGDirectDisplayID? {
-        guard !isStopped else { return nil }
-        resetting = true
-        let oldID = display?.displayID
-        if let oldID, let cur = CGDisplayCopyDisplayMode(oldID),
-           cur.width > 0, cur.height > 0, cur.pixelWidth > 0, cur.pixelHeight > 0 {
-            lastActiveMode = SavedDisplayMode(
-                pointsWide: cur.width, pointsHigh: cur.height,
-                pixelsWide: cur.pixelWidth, pixelsHigh: cur.pixelHeight
-            )
-        }
-        modeTask?.cancel(); modeTask = nil
-        if reconfigRegistered, let ctx = reconfigContext {
+    private func watchReconfiguration(_ on: Bool) {
+        if let ctx = reconfigContext {
             CGDisplayRemoveReconfigurationCallback(Self.displayReconfigurationCallback, ctx)
-            reconfigRegistered = false
             reconfigContext = nil
         }
-        if let activeStream = stream {
-            stream = nil
-            try? activeStream.removeStreamOutput(self, type: .screen)
-            try? await activeStream.stopCapture()
+        let ctx = Unmanaged.passUnretained(self).toOpaque()
+        if on, CGDisplayRegisterReconfigurationCallback(Self.displayReconfigurationCallback, ctx) == .success {
+            reconfigContext = ctx
         }
-        sampleQueue.sync {
-            self.refineTimer?.cancel()
-            self.refineTimer = nil
-        }
+    }
+
+    @MainActor
+    private func startStream(_ target: SCDisplay, _ mode: SavedDisplayMode) async throws {
+        captureWidth = mode.pixelsWide
+        captureHeight = mode.pixelsHigh
+        let capture = SCStream(filter: SCContentFilter(display: target, excludingWindows: []),
+                               configuration: makeStreamConfiguration(width: captureWidth, height: captureHeight), delegate: self)
+        try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+        stream = capture
+        requestKeyframe()
+        try await capture.startCapture()
+    }
+
+    @MainActor
+    private func stopStream() async {
+        guard let active = stream else { return }
+        stream = nil
+        try? active.removeStreamOutput(self, type: .screen)
+        try? await active.stopCapture()
+    }
+
+    @MainActor
+    func pauseForReset() async {
+        guard !isStopped else { return }
+        resetting = true
+        modeTask?.cancel(); modeTask = nil
+        watchReconfiguration(false)
+        await stopStream()
+        quietSampleQueue()
         lock.withLock { frames.discardWaiting() }
-        display = nil
-        if let serial = claimedSerialNum {
-            ActiveDisplayRegistry.shared.release(serialNum: serial)
-            claimedSerialNum = nil
-        }
-        return oldID
     }
 
     @MainActor
-    func recreateDisplayForReset() async -> (CGDirectDisplayID, SavedDisplayMode)? {
-        guard !isStopped,
-              let plan = displayPlan,
-              let preferred = preferredIdentity else {
-            resetting = false
-            return nil
-        }
-        do {
-            let (id, mode) = try await createAndConfigureVirtualDisplay(
-                plan: plan,
-                allowedModes: allowedModes,
-                allowedPointSizes: allowedPointSizes,
-                millimeters: displayMillimeters,
-                preferredIdentity: preferred,
-                preferredModeOverride: lastActiveMode,
-                checkCancellation: false
-            )
-            if isStopped {
-                display = nil
-                if let serial = claimedSerialNum {
-                    ActiveDisplayRegistry.shared.release(serialNum: serial)
-                    claimedSerialNum = nil
-                }
-                resetting = false
-                return nil
-            }
-            lastActiveMode = mode
-            VirtualDisplayCoordinator.shared.register(self)
-            return (id, mode)
-        } catch {
-            resetting = false
-            if !isStopped {
-                SenderLog.info("Virtual display reset failed for \(preferred.name): \(error)")
-                transport.stop("Virtual display reset failed: \(error)")
-            }
-            return nil
-        }
-    }
-
-    @MainActor
-    func restartCaptureAfterReset(id: CGDirectDisplayID, activeMode: SavedDisplayMode) async {
+    func resumeAfterReset() async {
         defer { resetting = false }
-        guard !isStopped else {
-            display = nil
-            if let serial = claimedSerialNum {
-                ActiveDisplayRegistry.shared.release(serialNum: serial)
-                claimedSerialNum = nil
-            }
-            VirtualDisplayCoordinator.shared.unregister(self)
-            return
-        }
+        guard !isStopped else { return }
         do {
-            let capW = activeMode.pixelsWide, capH = activeMode.pixelsHigh
-            captureWidth = capW
-            captureHeight = capH
-            let target = try await shareable(id, checkCancellation: false)
+            guard let display, let id = display.id, let mode = display.mode else {
+                throw SenderError("the virtual display is gone")
+            }
+            let target = try await shareable(id)
             guard !isStopped else { return }
             updateScrollScale(displayID: id)
             inputQueue.sync { self.input?.updateDisplayID(id) }
-            let ctx = Unmanaged.passUnretained(self).toOpaque()
-            if !reconfigRegistered,
-               CGDisplayRegisterReconfigurationCallback(Self.displayReconfigurationCallback, ctx) == .success {
-                reconfigContext = ctx
-                reconfigRegistered = true
-            }
+            watchReconfiguration(true)
             // While the Mac's screen is off the capture stays stopped; the mode
             // watcher starts it once the screen is back.
-            if !screenOff {
-                let filter = SCContentFilter(display: target, excludingWindows: [])
-                let configuration = makeStreamConfiguration(width: capW, height: capH)
-                let capture = SCStream(filter: filter, configuration: configuration, delegate: self)
-                try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-                stream = capture
-                requestKeyframe()
-                try await capture.startCapture()
-                guard !isStopped else {
-                    stream = nil
-                    try? capture.removeStreamOutput(self, type: .screen)
-                    try? await capture.stopCapture()
-                    return
-                }
-            }
-            startModeWatcher(id: id, initialTarget: activeMode, allowedPointSizes: allowedPointSizes)
-            let serialHex = String(format: "0x%08x", claimedSerialNum ?? preferredIdentity?.serialNum ?? 0)
-            SenderLog.info("Extended display \(id) (\(preferredIdentity?.name ?? panel.displayLabel), serial=\(serialHex)) resumed after virtual-display reset at \(activeMode.pointsWide)x\(activeMode.pointsHigh) (cap=\(capW)x\(capH))")
+            if !screenOff { try await startStream(target, mode) }
+            guard !isStopped else { await stopStream(); return }
+            startModeWatcher(display, id: id, initialTarget: mode)
+            SenderLog.info("\(describe(display, mode)) resumed after the reset")
         } catch {
-            if !isStopped {
-                SenderLog.info("Capture restart after virtual-display reset failed: \(error)")
-                transport.stop("Capture restart after virtual-display reset failed: \(error)")
-            }
+            guard !isStopped else { return }
+            SenderLog.info("Capture restart after virtual-display reset failed: \(error)")
+            transport.stop("Capture restart after virtual-display reset failed: \(error)")
         }
+    }
+
+    @MainActor
+    private func describe(_ display: ReceiverDisplay, _ mode: SavedDisplayMode) -> String {
+        let serial = String(format: "0x%08x", display.serial ?? display.identity.serialNum)
+        return "Extended display \(display.id ?? 0) (\(display.identity.name), serial=\(serial)) at \(mode.pointsWide)x\(mode.pointsHigh) (cap=\(mode.pixelsWide)x\(mode.pixelsHigh))"
     }
 
     // Main actor: CGVirtualDisplay installs its WindowServer callbacks on main.
@@ -537,146 +213,62 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             if !CGPreflightScreenCaptureAccess() {
                 _ = CGRequestScreenCaptureAccess()
             }
-            guard let plan = VirtualCanvasSizing.plan(pixelsWide: panel.width, pixelsHigh: panel.height, scale: panel.scale)
-            else { throw SenderError("Receiver panel dimensions are unsupported") }
-            let modes = VirtualDisplay.scaledModes(
-                panelWide: panel.width, panelHigh: panel.height,
-                scale: plan.requested.scale, maxPixelsPerAxis: plan.descriptorMaxPixelsPerAxis)
-            let pointSizes = modes.map { (Int($0.width), Int($0.height)) }
-            let millimeters = VirtualDisplay.syntheticMillimeters(for: modes)
-            let preferred = VirtualDisplayIdentity.derive(from: panel, hostIDOverride: hostIDOverride)
-            self.displayPlan = plan
-            self.allowedModes = modes
-            self.allowedPointSizes = pointSizes
-            self.displayMillimeters = millimeters
-            self.preferredIdentity = preferred
-
-            let (id, activeMode): (CGDirectDisplayID, SavedDisplayMode) = try await DisplaySetupGate.shared.withLock {
-                // If another virtual display is already active, drain all virtual
-                // displays to zero and recreate every CGVirtualDisplay before
-                // starting any SCStream so ScreenCaptureKit maps each stream to
-                // its own framebuffer (FB17797423).
-                let suspended = await VirtualDisplayCoordinator.shared.suspendAllIfNeeded()
-                let recreated: [(CaptureSession, CGDirectDisplayID, SavedDisplayMode)] = await Task { @MainActor in
-                    var out: [(CaptureSession, CGDirectDisplayID, SavedDisplayMode)] = []
-                    for session in suspended {
-                        if let pair = await session.recreateDisplayForReset() {
-                            out.append((session, pair.0, pair.1))
-                        }
-                    }
-                    return out
-                }.value
-
-                func resumeRecreated() async {
-                    guard !recreated.isEmpty else { return }
-                    await Task { @MainActor in
-                        for (session, resumedID, resumedMode) in recreated {
-                            await session.restartCaptureAfterReset(id: resumedID, activeMode: resumedMode)
-                        }
-                    }.value
-                }
-
-                let ownID: CGDirectDisplayID
-                let ownMode: SavedDisplayMode
-                do {
-                    try Task.checkCancellation()
-                    let pair = try await self.createAndConfigureVirtualDisplay(
-                        plan: plan,
-                        allowedModes: modes,
-                        allowedPointSizes: pointSizes,
-                        millimeters: millimeters,
-                        preferredIdentity: preferred,
-                        preferredModeOverride: nil,
-                        checkCancellation: true
-                    )
-                    ownID = pair.0
-                    ownMode = pair.1
-                    self.lastActiveMode = ownMode
-                    VirtualDisplayCoordinator.shared.register(self)
-                } catch {
-                    await resumeRecreated()
-                    throw error
-                }
-
-                // All CGVirtualDisplays are now attached; start all SCStreams.
-                await resumeRecreated()
-
-                do {
-                    let width = self.panel.width, height = self.panel.height
-                    let capW = ownMode.pixelsWide, capH = ownMode.pixelsHigh
-                    self.captureWidth = capW
-                    self.captureHeight = capH
-                    let target = try await self.shareable(ownID)
-                    try Task.checkCancellation()
-                    try self.configureEncoder(width: width, height: height)
-                    self.updateScrollScale(displayID: ownID)
-                    let remoteInput = RemoteInput(
-                        displayID: ownID,
-                        coordinator: self.inputCoordinator,
-                        capsSyncNegotiated: self.capsSyncNegotiated
-                    )
-                    self.inputQueue.sync { self.input = remoteInput }
-                    let ctx = Unmanaged.passUnretained(self).toOpaque()
-                    if CGDisplayRegisterReconfigurationCallback(Self.displayReconfigurationCallback, ctx) == .success {
-                        self.reconfigContext = ctx
-                        self.reconfigRegistered = true
-                    }
-                    self.transport.onVideoDrained = { [weak self] in
-                        self?.sampleQueue.async { [weak self] in
-                            self?.drainPendingFrame(forceAdmission: false)
-                        }
-                    }
-                    // Kept after stop: acknowledgements of frames already sent stay valid.
-                    self.transport.onFrameShown = { [weak self] in try self?.frameShown() }
-                    // Snapshot first: the receiver accepts capsLockState right after welcome, and
-                    // every later Mac change is broadcast through the same ordered transport.
-                    if self.capsSyncNegotiated {
-                        self.inputCoordinator.registerCapsLockSubscriber(sessionID: remoteInput.sessionID) { [weak self] state in
-                            self?.transport.sendObject(["type": "capsLockState", Wire.capsLockStateField: state])
-                        }
-                    }
-                    self.transport.sendObject(["type": "streamConfig", "codec": self.activeCodec, "width": width,
-                                               "height": height, "framesPerSecond": self.panel.fps])
-                    if Self.macScreenOff() {
-                        // Connected while the Mac's screen is off: the receiver's panel
-                        // follows it, and the mode watcher starts the capture once it is on.
-                        self.screenOff = true
-                        if self.screenStateNegotiated { self.transport.sendObject(["type": "screenState", "on": false]) }
-                        SenderLog.info("The Mac's screen is off or locked; capture starts when it is on")
-                    } else {
-                        let filter = SCContentFilter(display: target, excludingWindows: [])
-                        let configuration = self.makeStreamConfiguration(width: capW, height: capH)
-                        let capture = SCStream(filter: filter, configuration: configuration, delegate: self)
-                        try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQueue)
-                        self.stream = capture
-                        try await capture.startCapture()
-                    }
-                    try Task.checkCancellation()
-                    return (ownID, ownMode)
-                } catch {
-                    if let activeStream = self.stream {
-                        self.stream = nil
-                        try? activeStream.removeStreamOutput(self, type: .screen)
-                        try? await activeStream.stopCapture()
-                    }
+            try await DisplaySetupGate.shared.run {
+                let display = try await ReceiverDisplays.shared.display(for: self.panel, hostID: self.hostIDOverride)
+                self.display = display
+                display.session = self
+                do { try await self.beginCapture(display) } catch {
+                    await self.stopStream()
                     self.display = nil
-                    if let serial = self.claimedSerialNum {
-                        ActiveDisplayRegistry.shared.release(serialNum: serial)
-                        self.claimedSerialNum = nil
-                    }
-                    VirtualDisplayCoordinator.shared.unregister(self)
-                    await VirtualDisplayCoordinator.waitUntilOffline([ownID])
+                    await ReceiverDisplays.shared.leave(display, lost: self.keepsDisplay)
                     throw error
                 }
             }
-            startModeWatcher(id: id, initialTarget: activeMode, allowedPointSizes: pointSizes)
-            let serialHex = String(format: "0x%08x", claimedSerialNum ?? preferred.serialNum)
-            SenderLog.info("Extended display \(id) (\(preferred.name), serial=\(serialHex)) is active at \(activeMode.pointsWide)x\(activeMode.pointsHigh) (cap=\(activeMode.pixelsWide)x\(activeMode.pixelsHigh), out=\(panel.width)x\(panel.height), \(activeCodec), \(panel.identityKey))")
-            if !panel.frameAck { SenderLog.info(FrameStats.unavailableLine(receiver: panel.displayLabel)) }
         } catch {
-            await stopAsync("Capture setup failed: \(error)")
+            await stop("Capture setup failed: \(error)")
             throw error
         }
+    }
+
+    @MainActor
+    private func beginCapture(_ display: ReceiverDisplay) async throws {
+        guard let id = display.id, let mode = display.mode else { throw SenderError("The virtual display is gone") }
+        let target = try await shareable(id)
+        try Task.checkCancellation()
+        try configureEncoder(width: panel.width, height: panel.height)
+        updateScrollScale(displayID: id)
+        let remoteInput = RemoteInput(displayID: id, coordinator: inputCoordinator, capsSyncNegotiated: capsSyncNegotiated)
+        inputQueue.sync { self.input = remoteInput }
+        watchReconfiguration(true)
+        transport.onVideoDrained = { [weak self] in
+            self?.sampleQueue.async { [weak self] in
+                self?.drainPendingFrame(forceAdmission: false)
+            }
+        }
+        // Kept after stop: acknowledgements of frames already sent stay valid.
+        transport.onFrameShown = { [weak self] in try self?.frameShown() }
+        // Snapshot first: the receiver accepts capsLockState right after welcome, and
+        // every later Mac change is broadcast through the same ordered transport.
+        if capsSyncNegotiated {
+            inputCoordinator.registerCapsLockSubscriber(sessionID: remoteInput.sessionID) { [weak self] state in
+                self?.transport.sendObject(["type": "capsLockState", Wire.capsLockStateField: state])
+            }
+        }
+        transport.sendObject(["type": "streamConfig", "codec": activeCodec, "width": panel.width,
+                              "height": panel.height, "framesPerSecond": panel.fps])
+        if Self.macScreenOff() {
+            // Connected while the Mac's screen is off: the receiver's panel
+            // follows it, and the mode watcher starts the capture once it is on.
+            screenOff = true
+            if screenStateNegotiated { transport.sendObject(["type": "screenState", "on": false]) }
+            SenderLog.info("The Mac's screen is off or locked; capture starts when it is on")
+        } else {
+            try await startStream(target, mode)
+        }
+        try Task.checkCancellation()
+        startModeWatcher(display, id: id, initialTarget: mode)
+        SenderLog.info("\(describe(display, mode)) is active (out=\(panel.width)x\(panel.height), \(activeCodec), \(panel.identityKey))")
+        if !panel.frameAck { SenderLog.info(FrameStats.unavailableLine(receiver: panel.displayLabel)) }
     }
 
     private func makeStreamConfiguration(width: Int, height: Int) -> SCStreamConfiguration {
@@ -701,23 +293,6 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         return configuration
     }
 
-    private func selectNativeMode(id: CGDirectDisplayID, pointsWide: Int, pointsHigh: Int, pixelsWide: Int, pixelsHigh: Int) {
-        let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
-        guard let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode],
-              let match = modes.first(where: {
-                  $0.width == pointsWide && $0.height == pointsHigh
-                      && $0.pixelWidth == pixelsWide && $0.pixelHeight == pixelsHigh
-              }) ?? modes.first(where: { $0.width == pointsWide && $0.height == pointsHigh }) else { return }
-        if let cur = CGDisplayCopyDisplayMode(id),
-           cur.width == match.width, cur.height == match.height,
-           cur.pixelWidth == match.pixelWidth, cur.pixelHeight == match.pixelHeight { return }
-        var config: CGDisplayConfigRef?
-        if CGBeginDisplayConfiguration(&config) == .success, let config {
-            CGConfigureDisplayWithDisplayMode(config, id, match, nil)
-            CGCompleteDisplayConfiguration(config, .forSession)
-        }
-    }
-
     private enum RebuildResult {
         case succeeded
         case skipped
@@ -730,7 +305,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     @MainActor
-    private func rebuildStream(id: CGDirectDisplayID, sourceWidth: Int, sourceHeight: Int) async -> RebuildResult {
+    private func rebuildStream(id: CGDirectDisplayID, sourceWidth: Int, sourceHeight: Int, replacing: Bool = false) async -> RebuildResult {
         guard !stopped, !recovering, !resetting, !screenOff else { return .skipped }
         recovering = true
         defer { recovering = false }
@@ -747,7 +322,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         captureHeight = sourceHeight
         let cfg = makeStreamConfiguration(width: sourceWidth, height: sourceHeight)
         let filter = SCContentFilter(display: updated, excludingWindows: [])
-        if let active = stream {
+        if let active = stream, !replacing {
             do {
                 try await active.updateContentFilter(filter)
                 try await active.updateConfiguration(cfg)
@@ -818,24 +393,19 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
             return
         }
         SenderLog.info("The Mac's screen is off or locked; capture pauses\(screenStateNegotiated ? " and the receiver's panel follows" : "")")
-        if let active = stream {
-            stream = nil
-            try? active.removeStreamOutput(self, type: .screen)
-            try? await active.stopCapture()
-        }
+        await stopStream()
     }
 
     @MainActor
-    private func recoverStream() async {
+    private func recoverStream(replacing: Bool = false) async {
         try? await Task.sleep(for: .milliseconds(150))
-        guard !stopped, !resetting, !screenOff, let display else { return }
+        guard !stopped, !resetting, !screenOff, let id = display?.id else { return }
         // The capture cannot run while the Mac's screen is off; the mode
         // watcher restarts it when the screen is back.
         if Self.macScreenOff() { await screenTurned(off: true); return }
-        let m = CGDisplayCopyDisplayMode(display.displayID)
-        if case .failed(let error) = await rebuildStream(id: display.displayID,
-                                                         sourceWidth: m?.pixelWidth ?? panel.width,
-                                                         sourceHeight: m?.pixelHeight ?? panel.height) {
+        let m = CGDisplayCopyDisplayMode(id)
+        if case .failed(let error) = await rebuildStream(id: id, sourceWidth: m?.pixelWidth ?? panel.width,
+                                                         sourceHeight: m?.pixelHeight ?? panel.height, replacing: replacing) {
             if Self.macScreenOff() { await screenTurned(off: true); return }
             SenderLog.info("Capture stream recovery failed: \(error)")
             transport.stop("Capture stream recovery failed: \(error)")
@@ -843,7 +413,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
     }
 
     @MainActor
-    private func startModeWatcher(id: CGDirectDisplayID, initialTarget: SavedDisplayMode, allowedPointSizes: [(Int, Int)]) {
+    private func startModeWatcher(_ display: ReceiverDisplay, id: CGDirectDisplayID, initialTarget: SavedDisplayMode) {
         let settleUntil = ProcessInfo.processInfo.systemUptime + 2.0
         var lastSize = CGSize(width: initialTarget.pointsWide, height: initialTarget.pointsHigh)
         var lastPixels = CGSize(width: initialTarget.pixelsWide, height: initialTarget.pixelsHigh)
@@ -869,8 +439,7 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                         correctedDuringSettle = true
                         await DisplaySetupGate.shared.run {
                             guard !Task.isCancelled, !self.stopped, !self.resetting else { return }
-                            self.selectNativeMode(id: id, pointsWide: initialTarget.pointsWide, pointsHigh: initialTarget.pointsHigh,
-                                                  pixelsWide: initialTarget.pixelsWide, pixelsHigh: initialTarget.pixelsHigh)
+                            display.select(initialTarget)
                         }
                     }
                     continue
@@ -906,8 +475,8 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                         tried1xPanel = true
                         await DisplaySetupGate.shared.run {
                             guard !Task.isCancelled, !self.stopped, !self.resetting else { return }
-                            self.selectNativeMode(id: id, pointsWide: self.panel.width, pointsHigh: self.panel.height,
-                                                  pixelsWide: self.panel.width, pixelsHigh: self.panel.height)
+                            display.select(SavedDisplayMode(pointsWide: self.panel.width, pointsHigh: self.panel.height,
+                                                            pixelsWide: self.panel.width, pixelsHigh: self.panel.height))
                         }
                         if let updated = CGDisplayCopyDisplayMode(id) { m = updated }
                     }
@@ -945,25 +514,21 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
                 let chosen = SavedDisplayMode(
                     pointsWide: m.width, pointsHigh: m.height,
                     pixelsWide: m.pixelWidth, pixelsHigh: m.pixelHeight)
-                DisplayModeDB.shared.save(for: self.panel, mode: chosen, allowedPointSizes: allowedPointSizes)
+                DisplayModeDB.shared.save(for: self.panel, mode: chosen, allowedPointSizes: display.pointSizes)
                 SenderLog.info("Updated capture stream for scaled mode \(m.width)x\(m.height) (px=\(m.pixelWidth)x\(m.pixelHeight))")
             }
         }
     }
 
     @MainActor
-    private func shareable(_ id: CGDirectDisplayID, checkCancellation: Bool = true) async throws -> SCDisplay {
+    private func shareable(_ id: CGDirectDisplayID) async throws -> SCDisplay {
         for _ in 0..<40 {
-            if checkCancellation { try Task.checkCancellation() }
+            try Task.checkCancellation()
             let displays = try await SCShareableContent.current.displays
             if let match = displays.first(where: { $0.displayID == id && $0.width > 0 && $0.height > 0 }) {
                 return match
             }
-            if checkCancellation {
-                try await Task.sleep(for: .milliseconds(50))
-            } else {
-                try? await Task.sleep(for: .milliseconds(50))
-            }
+            try await Task.sleep(for: .milliseconds(50))
         }
         throw SenderError("The virtual display did not appear in ScreenCaptureKit")
     }
@@ -1102,14 +667,59 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, CMSampleBufferIsValid(sample), let image = CMSampleBufferGetImageBuffer(sample) else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-           let statusRaw = attachments.first?[.status] as? Int,
-           let status = SCFrameStatus(rawValue: statusRaw),
+        let info = (CMSampleBufferGetSampleAttachmentsArray(sample, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]])?.first
+        if let statusRaw = info?[.status] as? Int, let status = SCFrameStatus(rawValue: statusRaw),
            status != .complete && status != .started {
             return
         }
+        if let screen = info?[.screenRect] as? NSDictionary, let rect = CGRect(dictionaryRepresentation: screen), !rect.isEmpty {
+            checkSource(rect)
+        }
         let picture = CapturedPicture(image: image, pts: CMSampleBufferGetPresentationTimeStamp(sample))
         submitAndReschedule(picture, forceAdmission: false)
+    }
+
+    // Sample queue. After a virtual display went away, a new stream can deliver
+    // the picture of another one (FB17797423). Nothing fails then; only the
+    // place each picture was taken from tells, as in OpenDisplay's
+    // CaptureSourceCheck. Displays that change places do the same for a moment,
+    // so the last picture is looked at again later.
+    private func checkSource(_ rect: CGRect) {
+        shownRect = rect
+        guard sourceCheck == nil else { return }
+        guard showsAnotherDisplay(rect) else {
+            lock.withLock { sourceRepairs = 0 }
+            return
+        }
+        let check = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.sourceCheck = nil
+            guard let rect = self.shownRect, self.showsAnotherDisplay(rect) else { return }
+            self.shownRect = nil
+            Task { @MainActor [weak self] in await self?.repairSource(rect) }
+        }
+        sourceCheck = check
+        sampleQueue.asyncAfter(deadline: .now() + 1.5, execute: check)
+    }
+
+    private func showsAnotherDisplay(_ rect: CGRect) -> Bool {
+        let own = lock.withLock { capturedDisplay }
+        guard rect != CGDisplayBounds(own) else { return false }
+        var displays = [CGDirectDisplayID](repeating: 0, count: 32), count: UInt32 = 0
+        guard CGGetOnlineDisplayList(UInt32(displays.count), &displays, &count) == .success else { return false }
+        return displays.prefix(Int(count)).contains { $0 != own && CGDisplayBounds($0) == rect }
+    }
+
+    // A new stream for this display alone; if that does not help, all displays anew.
+    @MainActor
+    private func repairSource(_ rect: CGRect) async {
+        guard !stopped, !resetting, !recovering, !screenOff, let display, let id = display.id else { return }
+        let attempt = lock.withLock { sourceRepairs += 1; return sourceRepairs }
+        guard attempt <= 3 else { return }
+        let next = attempt == 3 ? "giving up" : "starting it again"
+        SenderLog.info("The capture of \(display.identity.name) shows \(rect), not its own \(CGDisplayBounds(id)); \(next)")
+        if attempt == 1 { await recoverStream(replacing: true) }
+        if attempt == 2 { await ReceiverDisplays.shared.reset() }
     }
 
     private func drainPendingFrame(forceAdmission: Bool) {
@@ -1492,8 +1102,9 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         }
     }
 
+    // The display goes too, unless it is kept for a receiver that was lost.
     @MainActor
-    func stopAsync(_ reason: String) async {
+    func stop(_ reason: String) async {
         let stats: (UInt64, UInt64, Double)? = lock.withLock {
             guard !stopped else { return nil }
             stopped = true
@@ -1503,66 +1114,14 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         guard let (encodedCount, droppedCount, totalMs) = stats else { return }
         transport.onVideoDrained = nil
         modeTask?.cancel(); modeTask = nil
-        if reconfigRegistered, let ctx = reconfigContext {
-            CGDisplayRemoveReconfigurationCallback(Self.displayReconfigurationCallback, ctx)
-            reconfigRegistered = false
-            reconfigContext = nil
-        }
+        watchReconfiguration(false)
         inputQueue.sync {
             self.input?.cancel()
             self.input?.detach()
             self.input = nil
         }
-        if let activeStream = stream {
-            stream = nil
-            try? activeStream.removeStreamOutput(self, type: .screen)
-            try? await activeStream.stopCapture()
-        }
-        sampleQueue.sync {
-            self.refineTimer?.cancel()
-            self.refineTimer = nil
-        }
-        let oldID = display?.displayID
-        finishTeardown(reason: reason, encodedCount: encodedCount, droppedCount: droppedCount, totalMs: totalMs)
-        if let oldID { await VirtualDisplayCoordinator.waitUntilOffline([oldID]) }
-    }
-
-    @MainActor
-    func stop(_ reason: String) {
-        lock.lock()
-        guard !stopped else { lock.unlock(); return }
-        stopped = true
-        frames.discardWaiting()
-        let encodedCount = framesEncoded
-        let droppedCount = framesDropped
-        let totalMs = totalEncodeMs
-        lock.unlock()
-        transport.onVideoDrained = nil
-        modeTask?.cancel(); modeTask = nil
-        sampleQueue.sync {
-            self.refineTimer?.cancel()
-            self.refineTimer = nil
-        }
-        if reconfigRegistered, let ctx = reconfigContext {
-            CGDisplayRemoveReconfigurationCallback(Self.displayReconfigurationCallback, ctx)
-            reconfigRegistered = false
-            reconfigContext = nil
-        }
-        inputQueue.sync {
-            self.input?.cancel()
-            self.input?.detach()
-            self.input = nil
-        }
-        if let activeStream = stream {
-            stream = nil
-            try? activeStream.removeStreamOutput(self, type: .screen)
-            activeStream.stopCapture { _ in }
-        }
-        finishTeardown(reason: reason, encodedCount: encodedCount, droppedCount: droppedCount, totalMs: totalMs)
-    }
-
-    @MainActor
-    private func finishTeardown(reason: String, encodedCount: UInt64, droppedCount: UInt64, totalMs: Double) {
+        await stopStream()
+        quietSampleQueue()
         if let encoder = encoder { VTCompressionSessionInvalidate(encoder) }
         encoder = nil
         metalScaler?.flush()
@@ -1570,12 +1129,6 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         metalScalerInitialized = false
         if let scalePool { CVPixelBufferPoolFlush(scalePool, .excessBuffers) }
         scalePool = nil
-        display = nil
-        if let serial = claimedSerialNum {
-            ActiveDisplayRegistry.shared.release(serialNum: serial)
-            claimedSerialNum = nil
-        }
-        VirtualDisplayCoordinator.shared.unregister(self)
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
             activityToken = nil
@@ -1587,5 +1140,19 @@ final class CaptureSession: NSObject, SCStreamOutput, SCStreamDelegate, @uncheck
         let avgMs = encodedCount > 0 ? String(format: "%.1f", totalMs / Double(encodedCount)) : "0.0"
         SenderLog.info("Session stats: frames=\(encodedCount) dropped=\(droppedCount) avg_enc=\(avgMs)ms")
         SenderLog.info(reason)
+        if let display {
+            self.display = nil
+            await DisplaySetupGate.shared.run { await ReceiverDisplays.shared.leave(display, lost: keepsDisplay) }
+        }
+    }
+
+    private func quietSampleQueue() {
+        sampleQueue.sync {
+            refineTimer?.cancel()
+            refineTimer = nil
+            sourceCheck?.cancel()
+            sourceCheck = nil
+            shownRect = nil
+        }
     }
 }

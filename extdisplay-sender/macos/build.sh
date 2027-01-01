@@ -312,6 +312,7 @@ TARGET="$(uname -m)-apple-macos13.0"
     "$ROOT/sources/VirtualKeyboardClient.swift" \
     "$ROOT/sources/Input.swift" \
     "$ROOT/sources/FramePipeline.swift" \
+    "$ROOT/sources/ReceiverDisplay.swift" \
     "$ROOT/sources/Capture.swift" \
     "$ROOT/sources/LinkInterfaces.swift" \
     "$ROOT/sources/Discovery.swift" \
